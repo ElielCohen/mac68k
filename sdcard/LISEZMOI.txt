@@ -1,0 +1,57 @@
+ZuluSCSI Pico Slim + Macintosh LC (Systeme 7.5.3, 4 Mo de RAM)
+===========================================================
+
+CONTENU DE LA CARTE
+  zuluscsi.ini  reglages (mode Mac, Wi-Fi, transfert de fichiers)
+  HD1.hda       disque SCSI ID 1 "BlueSCSI Bootstrap" : MacTCP, pilote DaynaPORT,
+                accessoire Wi-Fi, StuffIt, Fetch, navigateurs, outils disque
+  HD2.hda       disque SCSI ID 2 "Logiciels" : 500 Mo pour tes logiciels et jeux
+  NE4.img       fichier vide = carte reseau Wi-Fi DaynaPORT sur SCSI ID 4
+  shared/       depose ici des fichiers depuis un ordinateur moderne
+
+BRANCHEMENT
+  1. Mac LC eteint. Carte micro SD dans le ZuluSCSI, ZuluSCSI sur le port SCSI DB25.
+  2. Si la LED ne s'allume pas au demarrage, alimente le ZuluSCSI par son port USB.
+  3. Allume le LC : "BlueSCSI Bootstrap" et "Logiciels" apparaissent sur le bureau.
+  Le disque interne du LC doit etre sur un autre ID que 1, 2 et 4 (en general 0).
+
+WI-FI, UNE SEULE FOIS SUR LE LC
+  1. MacTCP : le Systeme 7.5.3 l'a souvent deja (Tableaux de bord > MacTCP).
+     - S'il y est : passe a l'etape 2.
+     - Si tu vois "TCP/IP" a la place, Open Transport est actif (trop lourd pour
+       4 Mo) : lance "Network Software Selector" (dossier Apple Extras), choisis
+       "Classic Networking", redemarre.
+     - S'il n'y a ni l'un ni l'autre : copie "BlueSCSI PicoW Setup > MacTCP Setup >
+       MacTCP" dans Dossier Systeme > Tableaux de bord, redemarre.
+  2. Pilote : double-clique "BlueSCSI PicoW Setup > DaynaPORT > DaynaPORT 7.5.3-DiskCopy6.image"
+     pour monter la disquette sur le bureau (l'installeur ne marche pas depuis un dossier),
+     lance l'installeur. Si "Easy Install" se plaint de fichiers plus recents :
+     "Customize" puis "DaynaPORT SCSI/Link" seul. Redemarre.
+  3. Tableau de bord MacTCP : choisis l'icone Ethernet, clique "More..." :
+       Obtain Address : Manually
+       Class : A (adresse en 10.x), puis glisse le curseur "Subnet Mask"
+               jusqu'a afficher 255.255.255.0
+       Gateway Address : 10.0.0.1
+       Domain Name Server : domaine "."  adresse 1.1.1.1  (coche Default)
+     OK, puis IP Address : 10.0.0.240   (une adresse libre de ta box)
+     Ferme et redemarre.
+  4. Test : "MacTCP Ping" vers 10.0.0.1 puis 1.1.1.1.
+
+  Changer de reseau sans toucher a la carte : accessoire de bureau
+  "BlueSCSI Toolbox > wifi_da-1.1 > Wi-Fi DA" (installe-le dans le menu Pomme).
+
+AJOUTER DES LOGICIELS
+  Methode simple : sur un ordinateur moderne, copie les fichiers (.sit, .hqx, .bin,
+  .img, .dsk) dans le dossier "shared" de la carte. Sur le LC, lance
+  "BlueSCSI Toolbox > Toolbox 1.1.2b2 > BlueSCSI SD Transfer" et telecharge-les
+  vers le disque "Logiciels". Decompresse avec StuffIt Expander (Stuff > Compression).
+  CD-ROM : une image nommee CD3.iso a la racine de la carte = lecteur CD sur ID 3.
+  Une fois le Wi-Fi en marche : Fetch (FTP) fonctionne aussi.
+
+EN CAS DE PROBLEME
+  Le ZuluSCSI ecrit zululog.txt a la racine de la carte a chaque demarrage.
+
+NAVIGATEUR WEB
+  BlueSCSI Bootstrap > BlueSCSI PicoW Setup > Browsers. Avec 4 Mo : MacWeb ou
+  MacLynx. Les sites HTTPS actuels ne passent pas ; utilise http://frogfind.com
+  ou http://68k.news

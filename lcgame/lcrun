@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds and installs the game (see lcput), starts a level and saves a screenshot with the
+# development timing line after a 6-second measurement.
+# usage: ./lcrun <name>     -> out/<name>.png   (needs a saved game: the title screen's
+#                              "Continue" must be available)
+cd "$(dirname "$0")" || exit 1
+mkdir -p out
+./lcput || exit 1
+cd ../lcagent
+L() { python3 lc.py "$@" 2>&1 | tail -1; sleep 3; }
+L key return; L key return; sleep 6      # title: Continue, then the level on the map
+L key tab; sleep 16                      # Tab shows the timing line (development only)
+L shot "../lcgame/out/$1.png"

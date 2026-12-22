@@ -1,0 +1,17 @@
+# Copy to the root of the SD card as zuluscsi.ini and fill in the Wi-Fi values.
+# The password is stored in plain text on the card: use a network you are happy with that.
+
+[SCSI]
+# Macintosh, System 7
+System = "Mac"
+# Lets the "BlueSCSI SD Transfer" application on the Mac read the "shared" folder
+EnableToolbox = 1
+
+# Wi-Fi (2.4 GHz only, WPA2). Replace both values, keep the quotes.
+WiFiSSID = "YOUR-NETWORK-NAME"
+WiFiPassword = "YOUR-PASSWORD"
+
+# Files on this card:
+#   HD1.hda  = SCSI ID 1, the "BlueSCSI Bootstrap" disk image (drivers, MacTCP, utilities)
+#   HD2.hda  = SCSI ID 2, a 500 MB disk for your own software
+#   NE4.img  = SCSI ID 4, an empty file: it makes the card present a DaynaPORT network adapter

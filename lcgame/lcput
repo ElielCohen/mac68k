@@ -1,0 +1,20 @@
+#!/bin/sh
+# Builds Pip's Island with Retro68 (in Docker), replaces it on the Macintosh through LCAgent
+# and starts it.
+# usage: ./lcput            (LC_APP_PATH overrides where it is installed on the Mac)
+cd "$(dirname "$0")" || exit 1
+DEST=${LC_APP_PATH:-"MACINTOSH LC:Tools:Pip's Island"}
+mkdir -p build
+docker run --rm --platform linux/amd64 -v "$PWD":/work -w /work/build ghcr.io/autc04/retro68:latest sh -c \
+    "cmake ../src -DCMAKE_TOOLCHAIN_FILE=/Retro68-build/toolchain/m68k-apple-macos/cmake/retro68.toolchain.cmake >/dev/null; make 2>&1 | grep -A6 -i 'error' | head -30; ls -la PipsIsland.bin" 2>&1 | tail -3
+cd ../lcagent
+# LCAgent takes one connection at a time and needs a moment between two of them.
+L() { python3 lc.py "$@" 2>&1 | tail -1; sleep 3; }
+# Command-Q goes to the front program: send it only when the game is running, or it would
+# quit whatever else is in front.
+if python3 lc.py procs | grep -q "Pip's Island"; then sleep 3; L key q c; sleep 4; fi
+sleep 2
+if python3 lc.py procs | grep -q "Pip's Island"; then echo "the game is still running: not replacing it"; exit 1; fi
+sleep 3
+L rm "$DEST"; L put ../lcgame/build/PipsIsland.bin "$DEST"; L launch "$DEST"
+sleep 12

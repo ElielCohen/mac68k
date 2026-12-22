@@ -1,0 +1,36 @@
+# build outputs
+build/
+out/
+__pycache__/
+*.pyc
+venv/
+.venv/
+lcgame/host/host
+lcgame/host/bench
+lcgame/host/bench68
+lcgame/host/wav
+lcgame/host/level*.bin
+lcgame/host/level*.way
+lcgame/host/*.pgm
+lcgame/host/sheet.png
+lcgame/host/prof.*
+lcgame/host/sounds/
+*.dSYM/
+
+# run-time state of the helpers
+lcchat/session.txt
+lcchat/outbox/
+lcchat/pictures/*
+!lcchat/pictures/.gitkeep
+lcweb/profile/
+lcweb/zoom.txt
+lcserver/data/
+lcserver/*.tar.gz
+
+# never commit these
+.env
+zuluscsi.ini
+*.hda
+*.img
+*.iso
+.DS_Store

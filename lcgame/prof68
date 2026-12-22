@@ -1,0 +1,5 @@
+#!/bin/sh
+# 68020 instruction profile of the drawing code, per function and per frame, run under
+# qemu-m68k in the "m68ktest" Docker image (build it once: docker build -t m68ktest host/m68k).
+# usage: ./prof68 <level> [w h walk]      TOP=20 ./prof68 1   for a longer table
+cd "$(dirname "$0")" && docker run --rm --platform linux/amd64 --privileged -v "$PWD":/work -w /work/host m68ktest sh prof68.sh "$@" && cd host && python3 prof68.py ${TOP:-14}

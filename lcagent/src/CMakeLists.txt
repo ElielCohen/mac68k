@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.5)
+project(LCAgent C)
+add_application(LCAgent CREATOR LCAg main.c size.r icons_agent.r)
+add_application(Claude CREATOR Clde claude.c claude.r icons_claude.r)
+add_application(Web CREATOR LCWb web.c web.r icons_web.r)
+target_compile_options(Web PRIVATE -O2 -m68020)

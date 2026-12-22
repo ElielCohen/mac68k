@@ -1,0 +1,18 @@
+# Macintosh LC helpers on the Synology (Container Manager > Project, or docker compose up -d).
+# Host networking: the helpers see the LC's real address (they accept only that one) and
+# listen on the NAS's own ports 6801 and 6802.
+services:
+  lcserver:
+    image: lcserver:latest
+    container_name: lcserver
+    network_mode: host
+    restart: unless-stopped
+    env_file: .env            # CLAUDE_CODE_OAUTH_TOKEN=...  (or ANTHROPIC_API_KEY=...)
+    environment:
+      LC_HOST: 10.0.0.240     # the Macintosh LC
+      LC_ALLOWED: 10.0.0.240,127.0.0.1
+      TZ: Asia/Jerusalem
+    volumes:
+      - ./data:/data          # conversation, pictures folder, browser profile
+    mem_limit: 2g
+    shm_size: 512m
