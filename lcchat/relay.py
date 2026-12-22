@@ -49,11 +49,14 @@ def session_id():
 
 
 def knowledge():
-    """Notes about the LC, read fresh for every question so edits apply at once."""
-    try:
-        return "\n\n" + open(os.path.join(HERE, "lc-notes.md")).read()
-    except OSError:
-        return ""
+    """Notes about the LC, read fresh for every question so edits apply at once. A file
+    in the data folder replaces the example that ships with the relay."""
+    for folder in (DATA, HERE):
+        try:
+            return "\n\n" + open(os.path.join(folder, "lc-notes.md")).read()
+        except OSError:
+            pass
+    return ""
 
 
 LC_TOOLS = ["mcp__lc__lc_info", "mcp__lc__lc_processes", "mcp__lc__lc_volumes",

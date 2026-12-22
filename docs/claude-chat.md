@@ -172,11 +172,11 @@ Macintosh LC with a 512 x 384 screen; reply in plain text without Markdown, tabl
 fences or emoji; keep replies short; use the tools for questions about the Mac's current
 state; use `lc_show_picture` to draw or show something.
 
-It then appends the whole of `lcchat/lc-notes.md`, read again for every message, so edits
-apply at once. The file in the repository describes one particular Mac (hardware, disks,
-systems, games); rewrite it for yours. It is read from the relay's own folder, not from
-`LC_DATA`: in the container it is copied into the image at `/app/lcchat/lc-notes.md`, so
-changing it there means rebuilding the image.
+It then appends the whole of `lc-notes.md`, read again for every message, so edits apply
+at once. The relay looks for the file in the data folder (`LC_DATA`) first and falls back
+to `lcchat/lc-notes.md`, the example in the repository, which describes one particular Mac.
+Write your own and put it in the data folder: in the container that is `data/lc-notes.md`
+next to the compose file, and no rebuild is needed.
 
 ## How it works
 

@@ -119,6 +119,7 @@ Everything that should survive an update is in `data/` next to the compose file:
 |---|---|
 | `data/session.txt` | The current conversation's identifier (`/new` in the chat starts another) |
 | `data/pictures/` | Pictures the chat may show on the Mac when asked |
+| `data/lc-notes.md` | Optional: your own notes about your Mac for the chat, replacing the example built into the image |
 | `data/profile/` | The browser's profile: cookies, cache |
 | `data/home/` | Claude Code's own settings |
 
