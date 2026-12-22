@@ -19,6 +19,7 @@ lcgame/host/sounds/
 
 # run-time state of the helpers
 lcchat/session.txt
+lcchat/lc-notes.md
 lcchat/outbox/
 lcchat/pictures/*
 !lcchat/pictures/.gitkeep

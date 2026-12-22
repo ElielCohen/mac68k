@@ -20,7 +20,7 @@ Mac: Claude app --TCP 6801--> relay.py --> claude -p --> Anthropic
 | Prebuilt application (MacBinary) | `dist/Claude.bin` |
 | Relay | `lcchat/relay.py` |
 | Tools given to the model (MCP server over stdio) | `lcchat/lc_mcp.py` |
-| Background notes given to the model | `lcchat/lc-notes.md` |
+| Background given to the model | gathered live by `lcchat/relay.py`; optional owner's notes in `lc-notes.md` (template: `lcchat/lc-notes.example.md`) |
 | Container with the relay and the web gateway | `lcserver/` |
 
 ## What it needs
@@ -172,11 +172,18 @@ Macintosh LC with a 512 x 384 screen; reply in plain text without Markdown, tabl
 fences or emoji; keep replies short; use the tools for questions about the Mac's current
 state; use `lc_show_picture` to draw or show something.
 
-It then appends the whole of `lc-notes.md`, read again for every message, so edits apply
-at once. The relay looks for the file in the data folder (`LC_DATA`) first and falls back
-to `lcchat/lc-notes.md`, the example in the repository, which describes one particular Mac.
-Write your own and put it in the data folder: in the container that is `data/lc-notes.md`
-next to the compose file, and no rebuild is needed.
+It then appends background gathered when the question arrives, so that nothing has to be
+written down and kept up to date:
+
+| Block | Source | Contents |
+|---|---|---|
+| The Macintosh now | LCAgent (`INFO`, `VOLS`, `PROCS`), reused for 2 minutes | Model, processor and floating-point unit, system version, memory installed and free, screen, network address, each disk with its size and free space, running programs and which is in front |
+| The relay | The machine it runs on | Host name, operating system and processor type, whether it is in a Docker container, the address and port the Mac reaches it at, the Claude Code version, the date and time |
+| Owner's notes | `lc-notes.md` in the data folder (`LC_DATA`), if present | Only what cannot be detected: repairs, quirks, what is on which disk, preferences. Start from `lcchat/lc-notes.example.md` |
+
+If LCAgent does not answer, the model is told so instead of being given stale values. The
+notes file is read again for every message, so edits apply at once; in the container it is
+`data/lc-notes.md` next to the compose file and needs no rebuild.
 
 ## How it works
 
@@ -277,5 +284,4 @@ address is the `STR ` 128 resource described above.
 | A long message is cut | The application sends at most 1000 characters; the relay reads at most 4000 bytes. |
 | No picture appears | Only the last picture of a reply is shown, after the reply ends. Use File > Show Last Picture to see it again. |
 | An SVG cannot be shown | Neither `rsvg-convert` nor `sips` is installed on the relay host. |
-| The model mentions a pictures folder "on the MacBook" | The fixed instruction and the tool descriptions say so. With the container, the folder is `pictures/` inside the data folder. |
 | Command-period does not end the work on the server | Stopping closes the connection; the relay logs `client went away` but does not stop the `claude` process itself. |

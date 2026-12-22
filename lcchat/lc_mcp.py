@@ -24,8 +24,8 @@ TOOLS = [
                        "data size, resource size, modified.",
      {"path": {"type": "string", "description": "Mac path ending with a colon"}}),
     ("lc_screenshot", "Take a screenshot of the LC's screen and return it as an image.", {}),
-    ("lc_list_pictures", "List the picture files the user has put in the pictures folder on the "
-                         "MacBook, which lc_show_picture can display.", {}),
+    ("lc_list_pictures", "List the picture files the user has put in the pictures folder beside the "
+                         "relay, which lc_show_picture can display.", {}),
     ("lc_show_picture", "Show a picture to the user in a popup window on the Macintosh LC, when the "
                         "reply ends. Either draw it yourself as SVG (kind 'svg': a complete <svg> "
                         "document, about 480x300, bold shapes and large text, since it is reduced to "

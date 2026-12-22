@@ -18,7 +18,7 @@ RUN pip install --no-cache-dir playwright==1.66.1 pillow numpy lz4 \
 RUN npm install -g @anthropic-ai/claude-code && npm cache clean --force
 
 RUN useradd -m -u 1026 lc && mkdir -p /data && chown lc /data
-COPY lcchat/relay.py lcchat/lc_mcp.py lcchat/lc-notes.md /app/lcchat/
+COPY lcchat/relay.py lcchat/lc_mcp.py lcchat/lc-notes.example.md /app/lcchat/
 COPY lcweb/gateway.py /app/lcweb/
 COPY lcagent/lc.py /app/lcagent/
 COPY lcserver/start.sh /app/start.sh

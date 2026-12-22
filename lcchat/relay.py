@@ -12,6 +12,8 @@ and showing a picture on it: an SVG it draws, or a file from the pictures folder
 """
 import json
 import os
+import platform
+import socket
 import socketserver
 import subprocess
 import sys
@@ -19,12 +21,16 @@ import time
 
 PORT = 6801
 # Settings come from the environment when this runs in the container (see ../lcserver);
-# the defaults are the MacBook's.
+# the defaults suit running it directly on a computer.
 ALLOWED = set(os.environ.get("LC_ALLOWED", "10.0.0.240,127.0.0.1").split(","))
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA = os.environ.get("LC_DATA", HERE)          # session, pictures, outbox
 SESSION_FILE = os.path.join(DATA, "session.txt")
 CLAUDE = os.environ.get("LC_CLAUDE", os.path.expanduser("~/.local/bin/claude"))
+LC_HOST = os.environ.get("LC_HOST", "10.0.0.240")     # the Macintosh, for the live facts
+
+sys.path.insert(0, os.path.join(HERE, "..", "lcagent"))
+import lc  # noqa: E402
 STYLE = (
     "The user is typing on a 1990 Macintosh LC with a 512x384 screen, through a small "
     "chat program. Reply in plain text only: no Markdown, no tables, no code fences, "
@@ -32,7 +38,7 @@ STYLE = (
     "that Macintosh live (system information, running programs, disks, folder listings, "
     "a screenshot); use them when the question is about its current state. You can also "
     "show a picture in a popup window on that Macintosh with lc_show_picture: a drawing "
-    "you write as SVG, or a file the user put in the pictures folder on the MacBook. Use "
+    "you write as SVG, or a file the user put in the pictures folder beside this relay. Use "
     "it when asked to draw or show something, or when a diagram explains better than text."
 )
 
@@ -48,15 +54,114 @@ def session_id():
         return None
 
 
-def knowledge():
-    """Notes about the LC, read fresh for every question so edits apply at once. A file
-    in the data folder replaces the example that ships with the relay."""
-    for folder in (DATA, HERE):
+MACHINES = {4: "Macintosh Plus", 5: "Macintosh SE", 6: "Macintosh II", 7: "Macintosh IIx", 8: "Macintosh IIcx",
+            9: "Macintosh SE/30", 10: "Macintosh Portable", 11: "Macintosh IIci", 13: "Macintosh IIfx",
+            17: "Macintosh Classic", 18: "Macintosh IIsi", 19: "Macintosh LC", 20: "Quadra 900",
+            21: "PowerBook 170", 22: "Quadra 700", 23: "Classic II", 24: "PowerBook 100", 25: "PowerBook 140",
+            26: "Quadra 950", 27: "Macintosh LC III", 37: "Macintosh LC II"}
+PROCESSORS = {1: "68000", 2: "68010", 3: "68020", 4: "68030", 5: "68040"}
+FACTS_FOR = 120                 # seconds a reading of the Macintosh is reused
+_facts = (0.0, "")
+_claude_version = None
+
+
+def mb(n):
+    return "%.1f MB" % (n / 1048576.0)
+
+
+def mac_facts():
+    """What the Macintosh says about itself right now, asked through LCAgent."""
+    a = lc.Agent(LC_HOST, timeout=8)
+    try:
+        info = dict(line.split("=", 1) for line in a.lines("INFO") if "=" in line)
+        vols = [v.split("\t") for v in a.lines("VOLS")]
+        procs = [p.split("\t") for p in a.lines("PROCS")]
+    finally:
+        a.close()
+
+    def num(key):
         try:
-            return "\n\n" + open(os.path.join(folder, "lc-notes.md")).read()
-        except OSError:
-            pass
-    return ""
+            return int(info.get(key, ""), 0)
+        except ValueError:
+            return None
+
+    out = []
+    mach, proc, sysv = num("mach"), num("proc"), num("sysv")
+    if mach is not None:
+        out.append("Model: %s" % MACHINES.get(mach, "machine type %d (Gestalt 'mach')" % mach))
+    if proc is not None:
+        out.append("Processor: %s, %s" % (PROCESSORS.get(proc, "type %d" % proc),
+                                          "with a floating-point unit" if num("fpu") else "no floating-point unit"))
+    if sysv is not None:
+        out.append("System software: %d.%d.%d" % (sysv >> 8, (sysv >> 4) & 15, sysv & 15))
+    if num("ram"):
+        out.append("Memory: %s installed, %s free for programs now%s" % (
+            mb(num("ram")), mb(num("tempfree") or 0), ", virtual memory on" if num("vm") else ""))
+    if num("width"):
+        out.append("Screen: %d x %d, %d-bit colour" % (num("width"), num("height") or 0, num("depth") or 0))
+    ip = num("ip")
+    if ip:
+        out.append("Network: address %d.%d.%d.%d, %s" % (ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255,
+                                                       "MacTCP" if num("mtcp") else "no MacTCP reported"))
+    for v in vols:
+        if len(v) >= 5:
+            try:
+                size, free = int(v[2]) * int(v[3]), int(v[2]) * int(v[4])
+            except ValueError:
+                continue
+            out.append("Disk \"%s\": %s, %s free" % (v[0], mb(size), mb(free)))
+    names = [p[0] + (" (in front)" if p[-1] == "1" else "") for p in procs if p and p[0]]
+    if names:
+        out.append("Running programs: " + ", ".join(names))
+    return out
+
+
+def relay_facts():
+    """Where this relay runs: the model is often asked."""
+    global _claude_version
+    where = "%s %s (%s)" % (platform.system(), platform.release(), platform.machine())
+    if os.path.exists("/.dockerenv"):
+        where += ", inside a Docker container"
+    out = ["This relay runs on a machine named \"%s\": %s" % (socket.gethostname(), where)]
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect((LC_HOST, 9))                      # no packet is sent: this only picks the route
+        out.append("The Macintosh reaches it at %s, port %d" % (s.getsockname()[0], PORT))
+        s.close()
+    except OSError:
+        pass
+    if _claude_version is None:
+        try:
+            _claude_version = subprocess.run([CLAUDE, "--version"], capture_output=True, text=True,
+                                             timeout=20).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            _claude_version = ""
+    if _claude_version:
+        out.append("Answers come from the Claude Code command line, version " + _claude_version)
+    out.append("Date and time here: " + time.strftime("%A %d %B %Y, %H:%M"))
+    return out
+
+
+def knowledge():
+    """Background for the model, gathered when the question arrives instead of written down
+    once: the Macintosh's own account of itself, and where this relay runs. A file lc-notes.md
+    in the data folder adds what cannot be detected (repairs, quirks, preferences)."""
+    global _facts
+    now = time.time()
+    if now - _facts[0] > FACTS_FOR:
+        try:
+            mac = "Read from the Macintosh just now, through LCAgent:\n- " + "\n- ".join(mac_facts())
+        except Exception as e:  # the chat must go on without them
+            mac = ("The Macintosh did not answer LCAgent just now (%s), so nothing is known about its "
+                   "current state. LCAgent has to be running there for the tools to work." % e)
+            log("live facts failed:", repr(e))
+        _facts = (now, mac)
+    text = "\n\n" + _facts[1] + "\n\nAbout this relay:\n- " + "\n- ".join(relay_facts())
+    try:
+        text += "\n\nNotes written by the owner:\n" + open(os.path.join(DATA, "lc-notes.md")).read()
+    except OSError:
+        pass
+    return text
 
 
 LC_TOOLS = ["mcp__lc__lc_info", "mcp__lc__lc_processes", "mcp__lc__lc_volumes",

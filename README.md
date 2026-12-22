@@ -38,7 +38,7 @@ python3 lcagent/lc.py launch "MACINTOSH LC:Tools:Pip's Island"
 |---|---|
 | `dist/` | The four Mac applications, built, as MacBinary files (`.bin`) |
 | `lcagent/` | `src/`: LCAgent, Claude and Web (C, built with Retro68). `lc.py`: the client |
-| `lcchat/` | The chat relay, the tools the model gets, and its notes about the Mac |
+| `lcchat/` | The chat relay (it reads the Mac's state live for the model) and the tools the model gets |
 | `lcweb/` | The web gateway and a test client |
 | `lcserver/` | Dockerfile and compose file for the relay and the gateway |
 | `lcgame/` | Pip's Island: engine, Mac shell, level builder, test and profiling tools |
