@@ -41,7 +41,7 @@ On the server:
 - Python 3 with `playwright` (pinned to 1.66.1), Pillow, numpy and lz4
   (`requirements.txt`), and Playwright's Chromium.
 - Memory: the gateway container uses about 500 MB of RAM with a page open.
-  `docker-compose.yml` limits the container to 2 GB and gives it 512 MB of shared memory.
+  `docker-compose.yml` limits the container to 1.5 GB and gives it 512 MB of shared memory.
 
 ## Install
 
@@ -224,6 +224,10 @@ Each pixel is one byte, an index into the standard Macintosh 8-bit system colour
   first, so the page appears as it arrives.
 - **Idle.** After 4 seconds without a change the screencast is stopped and the page is
   looked at once a second; any command wakes it.
+- **Light on the server.** At most 15 pictures a second are taken from the page, however
+  fast it animates. Two minutes after the Mac disconnects, the page is replaced by the
+  start page, so that nothing keeps running. `docker-compose.yml` limits the container to
+  1.5 processor cores at a quarter of the normal priority, and 1.5 GB of memory.
 - A Mac that does not acknowledge a frame for 20 seconds is disconnected.
 - **Watchdog.** If the gateway's loop stops coming round for 90 seconds (a browser call
   that never returns), the process logs where it was stuck and ends. In the container the

@@ -152,6 +152,8 @@ PIECE = 36000                  # a large change is sent in pieces of about this 
 WINDOW = 2                     # frames that may be on their way at once
 IDLE_AFTER = 4.0               # seconds without a change before the screencast is paused
 IDLE_CHECK = 1.0               # then one look at the page this often
+FPS = 15                       # pictures taken from the page per second, at most
+UNLOAD_AFTER = 120             # seconds without an LC before the page is replaced by the start page
 
 
 class Client:
@@ -242,6 +244,9 @@ class Browser:
         self.ahead = None           # (first page row, pixels): rows read ahead, on their way to the LC
         self.ahead_at = 0.0
         self.capturing = False
+        self.unacked = None
+        self.acked_at = 0.0
+        self.left_at = None         # since when no LC is connected
         self.adopt(self.context.pages[0] if self.context.pages else self.context.new_page())
         self.context.on("page", self.adopt)
         self.page.set_content(START_PAGE)
@@ -272,10 +277,10 @@ class Browser:
             self.raw = ev["data"]
             self.raw_scroll = ev["metadata"].get("scrollOffsetY", 0)
             self.raw_new = True
-        try:
-            self.cdp.send("Page.screencastFrameAck", {"sessionId": ev["sessionId"]})
-        except PlaywrightError:
-            pass
+        # Chromium sends the next picture only once this one is acknowledged. That is done
+        # from tick(), at most FPS times a second: an animated page then costs the server a
+        # bounded amount of work instead of 60 pictures a second.
+        self.unacked = ev["sessionId"]
 
     def start_cast(self):
         if not self.casting:
@@ -288,6 +293,7 @@ class Browser:
                 log("screencast failed:", str(e).split("\n")[0][:120])
 
     def stop_cast(self):
+        self.unacked = None
         if self.casting:
             self.casting = False
             try:
@@ -312,6 +318,24 @@ class Browser:
     def tick(self, connected):
         """Called all the time: lets the engine's messages through and paces the screencast."""
         now = time.time()
+        if self.unacked is not None and now - self.acked_at >= 1.0 / FPS:
+            session, self.unacked, self.acked_at = self.unacked, None, now
+            try:
+                self.cdp.send("Page.screencastFrameAck", {"sessionId": session})
+            except PlaywrightError:
+                pass
+        if connected:
+            self.left_at = None
+        elif self.left_at is None:
+            self.left_at = now
+        elif self.left_at and now - self.left_at > UNLOAD_AFTER:
+            # Nobody is looking: put the start page back, so that the page left open
+            # (scripts, video, timers) stops using the server.
+            self.left_at = 0
+            try:
+                self.go("about:start")
+            except PlaywrightError:
+                pass
         if not connected:
             self.stop_cast()
         elif now - self.changed_at > IDLE_AFTER:
@@ -325,8 +349,11 @@ class Browser:
                 self.checked_at = now
         else:
             self.start_cast()
+        # How long to let the engine's messages through before the next round: short while
+        # the page is being watched, longer when it is at rest or nobody is connected.
+        pause = 250 if not connected else (4 if self.casting else 40)
         try:
-            self.page.wait_for_timeout(4 if connected else 50)
+            self.page.wait_for_timeout(pause)
         except PlaywrightError:
             time.sleep(0.05)
 

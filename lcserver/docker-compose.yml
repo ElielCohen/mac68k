@@ -14,5 +14,9 @@ services:
       TZ: Asia/Jerusalem
     volumes:
       - ./data:/data          # conversation, pictures folder, browser profile
-    mem_limit: 2g
+    # Kept light, so that the NAS's own work always comes first: at most one and a half
+    # processor cores, a quarter of the usual priority when the NAS is busy, 1.5 GB of memory.
+    cpus: 1.5
+    cpu_shares: 256
+    mem_limit: 1536m
     shm_size: 512m
