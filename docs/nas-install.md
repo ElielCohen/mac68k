@@ -11,7 +11,7 @@ Linux host with Docker follows the same steps.
 | Need | Detail |
 |---|---|
 | Processor | 64-bit Intel or AMD. ARM 64-bit works for the image built natively, but was only tested on a development machine |
-| Memory | About 500 MB while a page is open; the compose file caps the container at 1.5 GB and 1.5 processor cores, at low priority |
+| Memory | About 500 MB while a page is open; the compose file caps the container at 1.5 GB and gives it a low processor priority |
 | Disk | About 1 GB for the image, plus the browser profile |
 | Network | A fixed address on the same network as the Mac (the Mac applications have it built in), ports 6801 and 6802 free |
 | Clock | Correct date and time, or secure sites and the sign-in fail |

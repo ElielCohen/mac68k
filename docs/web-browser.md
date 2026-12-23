@@ -226,8 +226,8 @@ Each pixel is one byte, an index into the standard Macintosh 8-bit system colour
   looked at once a second; any command wakes it.
 - **Light on the server.** At most 15 pictures a second are taken from the page, however
   fast it animates. Two minutes after the Mac disconnects, the page is replaced by the
-  start page, so that nothing keeps running. `docker-compose.yml` limits the container to
-  1.5 processor cores at a quarter of the normal priority, and 1.5 GB of memory.
+  start page, so that nothing keeps running. `docker-compose.yml` gives the container a
+  quarter of the normal processor priority when the server is busy, and 1.5 GB of memory.
 - A Mac that does not acknowledge a frame for 20 seconds is disconnected.
 - **Watchdog.** If the gateway's loop stops coming round for 90 seconds (a browser call
   that never returns), the process logs where it was stuck and ends. In the container the

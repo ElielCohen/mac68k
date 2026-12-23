@@ -14,9 +14,9 @@ services:
       TZ: Asia/Jerusalem
     volumes:
       - ./data:/data          # conversation, pictures folder, browser profile
-    # Kept light, so that the NAS's own work always comes first: at most one and a half
-    # processor cores, a quarter of the usual priority when the NAS is busy, 1.5 GB of memory.
-    cpus: 1.5
+    # Kept light, so that the NAS's own work always comes first: a quarter of the usual
+    # processor priority whenever the NAS is busy, and 1.5 GB of memory. (No `cpus:` limit:
+    # Synology's kernel has no CFS quota and refuses to start the container with one.)
     cpu_shares: 256
     mem_limit: 1536m
     shm_size: 512m
