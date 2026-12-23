@@ -40,6 +40,7 @@ static Boolean gQuit, gFront = true, gShowFps, gWasWon, gSameColours;
 static long gLastTick, gFpsTick, gHudTick, gEventTick, gAboutUntil, gWonAt;
 static short gFrames, gFps, gLevel, gLevelCount;
 static char gHudText[128];
+static volatile long gOptLast;           /* tick of the last press of Option, 0 for none */
 static long gVirt[5];                   /* typed keys count as held for a moment */
 static long gT[4], gTShow[4], gPShow[6];
 static Prefs gPrefs;
@@ -834,8 +835,15 @@ static void handle_event(EventRecord *ev)
             if (ch == '!' && gShowFps) eng_debug_win();     /* test aid, only while the frame rate is shown: ends the level */
             eng_status(&st);
             if (st.won && (ch == 0x0D || ch == 0x03)) { open_result(); break; }
-            if (ch == 0x1C || ch == 'a' || ch == 'q') gVirt[0] = until;
-            if (ch == 0x1D || ch == 'd') gVirt[1] = until;
+            /* One press of a turn key is one step; holding it is handled by the engine from
+               read_keys, so repeated key events are not counted. */
+            if (ev->what == keyDown) {
+                short code = (short)((ev->message & keyCodeMask) >> 8);
+                /* arrows by character; the letter and keypad keys by position, as in read_keys */
+                short dir = ch == 0x1C ? -1 : ch == 0x1D ? 1 : (unsigned char)ch <= ' ' ? 0
+                          : (code == 0x00 || code == 0x56) ? -1 : (code == 0x02 || code == 0x58) ? 1 : 0;
+                if (dir) { eng_turn(dir, (ev->modifiers & optionKey) != 0); gOptLast = 0; }
+            }
             if (ch == 0x1E || ch == 'w' || ch == 'z') gVirt[2] = until;
             if (ch == 0x1F || ch == 's') gVirt[3] = until;
             if (ch == ' ') gVirt[4] = until;
@@ -860,6 +868,23 @@ static void handle_event(EventRecord *ev)
     }
 }
 
+/* The Option key gives no event, and a quick tap would fall between two frames, so a task run
+   at every screen refresh watches it. Two presses within 0.4 s ask to square up the hero. */
+static VBLTask gVbl;
+static volatile Boolean gOptWas, gSquare;
+
+static pascal void option_watch(void)
+{
+    Boolean down = (*(volatile unsigned char *)(0x174 + 7) & 4) != 0;      /* KeyMap, key 0x3A */
+    long now = *(volatile long *)0x16A;                                    /* Ticks */
+    if (down && !gOptWas) {
+        if (gOptLast && now - gOptLast <= 24) { gSquare = true; gOptLast = 0; }
+        else gOptLast = now ? now : 1;
+    }
+    gOptWas = down;
+    gVbl.vblCount = 1;
+}
+
 static unsigned read_keys(void)
 {
     unsigned char km[16];
@@ -874,8 +899,9 @@ static unsigned read_keys(void)
     if (DOWN(0x7E) || DOWN(0x0D) || DOWN(0x5B)) keys |= KEY_UP;
     if (DOWN(0x7D) || DOWN(0x01) || DOWN(0x57)) keys |= KEY_DOWN;
     if (DOWN(0x31) || DOWN(0x52)) keys |= KEY_JUMP;                    /* space, keypad 0 */
+    if (DOWN(0x3A)) keys |= KEY_FINE;                                  /* Option */
 #undef DOWN
-    for (i = 0; i < 5; i++) if (gVirt[i] > now) keys |= 1u << i;
+    for (i = 2; i < 5; i++) if (gVirt[i] > now) keys |= 1u << i;
     return keys;
 }
 
@@ -918,6 +944,8 @@ int main(void)
     Rect r;
     EventRecord ev;
     short i;
+
+    Boolean vblOn = false;
 
     MaxApplZone();
     InitGraf(&qd.thePort);
@@ -1011,6 +1039,8 @@ int main(void)
     ShowWindow(gWin);
     gLastTick = gFpsTick = TickCount();
 
+    gVbl.qType = vType; gVbl.vblAddr = (ProcPtr)option_watch; gVbl.vblCount = 1; gVbl.vblPhase = 0;
+    vblOn = VInstall(&gVbl) == noErr;
     while (!gQuit) {
         long now, t0 = TickCount(), t1, t2;
         Boolean playing = gFront && gScreen == S_PLAY;
@@ -1024,14 +1054,15 @@ int main(void)
         now = TickCount();
         gT[0] += now - t0;
         if (gScreen != S_PLAY) {
-            gLastTick = now;
+            gLastTick = now; gSquare = false;
             if (!gFront) continue;
             if (gDirty) draw_screen();
             else if (gPortrait && now - gSpinTick >= 6) { gSpinTick = now; gAngle = (short)((gAngle + 24) & 1023); SetPort(gWin); draw_portrait(); }
             continue;
         }
-        if (!playing) { gLastTick = now; continue; }
+        if (!playing) { gLastTick = now; gSquare = false; continue; }
         if (now == gLastTick) continue;
+        if (gSquare) { gSquare = false; eng_square(); }
         eng_step((int)(now - gLastTick), read_keys());
         gLastTick = now;
         game_events();
@@ -1051,6 +1082,7 @@ int main(void)
         if (now - gHudTick >= 20) { gHudTick = now; draw_hud(false); }
         if (gWasWon && now - gWonAt > 240) open_result();          /* four seconds to enjoy it, then the result */
     }
+    if (vblOn) VRemove(&gVbl);
     music_stop();
     if (gFxChan) SndDisposeChannel(gFxChan, true);
     if (gMusicChan) SndDisposeChannel(gMusicChan, true);

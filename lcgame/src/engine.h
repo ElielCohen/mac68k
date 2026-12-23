@@ -9,6 +9,7 @@
 #define KEY_UP    4
 #define KEY_DOWN  8
 #define KEY_JUMP  16
+#define KEY_FINE  32                         /* held with a turn key: quarter steps */
 
 /* Things that just happened, for sounds (eng_events returns them once). */
 #define EV_JUMP 1
@@ -45,8 +46,16 @@ void eng_interlace(int on);
 int eng_field(void);
 /* Restarts the level. */
 void eng_reset(void);
-/* Advances the game by a number of 1/60 s ticks with the given keys held. */
+/* Advances the game by a number of 1/60 s ticks with the given keys held. KEY_LEFT and
+   KEY_RIGHT only repeat the turn while they stay down: the press itself is given to eng_turn. */
 void eng_step(int ticks, unsigned keys);
+/* Turns the hero at once by a number of steps (negative: to the left). A step is 1/16 of a
+   turn (22.5 degrees), or a quarter of that (1/64 of a turn) when fine is set. Call it once
+   for each press of a turn key. */
+void eng_turn(int steps, int fine);
+/* Turns the hero to the nearest of the four directions of the level (a multiple of a quarter
+   turn). */
+void eng_square(void);
 /* Draws the current frame. */
 void eng_render(void);
 void eng_status(EngStatus *out);

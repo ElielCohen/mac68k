@@ -42,7 +42,12 @@
 #define STEP_GROUND U12(0.4)
 #define STEP_AIR U12(0.1)
 #define SPEED 341                            /* 5 units per second */
-#define TURN 9
+/* Pip turns by fixed steps of a sixteenth of a turn (22.5 degrees), so four steps are exactly
+   a right angle and the hero can always be put back square with the level. */
+#define TURN_STEP 64
+#define TURN_FINE 16                         /* a quarter step, with KEY_FINE */
+#define TURN_HOLD 18                         /* ticks a turn key is held before it repeats */
+#define TURN_REPEAT 7                        /* ticks between two repeated steps */
 #define GRAVITY 42
 #define JUMP_V 945
 #define MAX_FALL 1400
@@ -91,6 +96,8 @@ static char gName[25];
 
 /* Player and game state */
 static int32_t gPx, gPy, gPz, gVy;
+static int gTurnHeld, gTurnDir;
+void eng_turn(int steps, int fine);
 static int gFacing, gOnGround, gStandOn, gPrevJump, gWalk, gMoving, gCoyote, gJumpBuf;
 static int32_t gShadowY;
 static int gGems, gFalls, gWon;
@@ -320,6 +327,7 @@ static void place_player(void)
 {
     gPx = gStart[0]; gPy = gStart[1]; gPz = gStart[2];
     gVy = 0; gFacing = gStartFacing & 1023; gOnGround = 0; gStandOn = -1;
+    gTurnHeld = gTurnDir = 0;
     gShadowY = gPy;
 }
 
@@ -430,8 +438,12 @@ static void one_tick(unsigned keys)
         }
     }
 
-    if (keys & KEY_LEFT) gFacing = (gFacing - TURN) & 1023;
-    if (keys & KEY_RIGHT) gFacing = (gFacing + TURN) & 1023;
+    /* A press turns by one step (eng_turn); a key kept down repeats after a moment. */
+    {
+        int dir = ((keys & KEY_RIGHT) ? 1 : 0) - ((keys & KEY_LEFT) ? 1 : 0);
+        if (dir != gTurnDir) { gTurnDir = dir; gTurnHeld = 0; }
+        else if (dir && ++gTurnHeld >= TURN_HOLD) { gTurnHeld -= TURN_REPEAT; eng_turn(dir, (keys & KEY_FINE) != 0); }
+    }
     if (keys & KEY_UP) sp = SPEED;
     else if (keys & KEY_DOWN) sp = -SPEED / 2;
     gMoving = sp != 0;
@@ -546,6 +558,18 @@ static void one_tick(unsigned keys)
         e = ty - gCam[1];
         if (e) { int32_t s = e / 8; if (!s) s = e > 0 ? 1 : -1; gCam[1] += s; }
     }
+}
+
+void eng_turn(int steps, int fine)
+{
+    if (gWon) return;
+    /* Fine steps divide the big ones, so the facing always stays on the fine grid. */
+    gFacing = ((gFacing & ~(TURN_FINE - 1)) + steps * (fine ? TURN_FINE : TURN_STEP)) & 1023;
+}
+
+void eng_square(void)
+{
+    if (!gWon) gFacing = (gFacing + 128) & 0x300;
 }
 
 void eng_step(int ticks, unsigned keys)

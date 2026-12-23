@@ -28,6 +28,16 @@ static double rect_gap(const int32_t *amn, const int32_t *amx, const int32_t *bm
     return sqrt(dx * dx + dz * dz) / 256.0;
 }
 
+/* The test player turns as a person does: one press for one step of 1/16 of a turn, at most
+   one press every 7 ticks. */
+static void aim(int diff, int tick)
+{
+    static int last = -100;
+    if (abs(diff) <= 32 || tick - last < 7) return;
+    last = tick;
+    eng_turn(diff > 0 ? 1 : -1, 0);
+}
+
 static int bot(int level, int every)
 {
     int way[64][2], nway = 0, wp = 1, tick, lastFalls = 0, wasStand = -1;
@@ -77,7 +87,7 @@ static int bot(int level, int every)
                     want = atan2(sp[0] - p[0], sp[2] - p[2]) * 1024.0 / (2 * M_PI);
                     diff = (((int)want - facing + 512) & 1023) - 512;
                     if (sd < 0.3) keys = KEY_JUMP;
-                    else { if (diff > 6) keys |= KEY_RIGHT; else if (diff < -6) keys |= KEY_LEFT; if (abs(diff) < 36) keys |= KEY_UP; }
+                    else { aim(diff, tick); if (abs(diff) < 36) keys |= KEY_UP; }
                     eng_step(1, keys);
                     continue;
                 }
@@ -85,7 +95,7 @@ static int bot(int level, int every)
         }
         want = atan2(tx - p[0], tz - p[2]) * 1024.0 / (2 * M_PI);
         diff = (((int)want - facing + 512) & 1023) - 512;
-        if (diff > 6) keys |= KEY_RIGHT; else if (diff < -6) keys |= KEY_LEFT;
+        if (tick >= 3) aim(diff, tick);
         aligned = abs(diff) < 36;
         if (!ground) {
             keys |= KEY_JUMP;
@@ -149,7 +159,7 @@ int main(int argc, char **argv)
         if (!*script) break;
         if (*script == 's') { save(); script++; continue; }
         while (*script && strchr("lrudj", *script)) {
-            switch (*script++) { case 'l': keys |= KEY_LEFT; break; case 'r': keys |= KEY_RIGHT; break;
+            switch (*script++) { case 'l': keys |= KEY_LEFT; eng_turn(-1, 0); break; case 'r': keys |= KEY_RIGHT; eng_turn(1, 0); break;
             case 'u': keys |= KEY_UP; break; case 'd': keys |= KEY_DOWN; break; case 'j': keys |= KEY_JUMP; break; }
         }
         ticks = (int)strtol(script, (char **)&script, 10);

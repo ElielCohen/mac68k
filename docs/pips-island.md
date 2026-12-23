@@ -102,7 +102,9 @@ The movement keys are read by key position, so the letter keys work on any keybo
 
 | Action | Keys |
 |---|---|
-| Turn left / turn right | Left / Right arrow, A / D, keypad 4 / 6 |
+| Turn one step left / right (22.5 degrees) | Left / Right arrow, A / D, keypad 4 / 6 |
+| Turn a quarter step (about 5.6 degrees) | Option with a turn key |
+| Face the nearest of the level's four directions | Option twice quickly |
 | Walk forward | Up arrow, W, keypad 8 |
 | Walk backward (half speed) | Down arrow, S, keypad 5 |
 | Jump | Space, keypad 0 |
@@ -113,6 +115,12 @@ Holding Space gives a full jump; releasing it early gives a short one. A jump st
 is pressed up to a tenth of a second after walking off an edge, or up to a tenth of a second
 before landing. Pip walks at 5 units a second, is 1.2 units tall, and jumps about 2.6 units high
 and 3.5 units far.
+
+Pip turns by fixed steps: one press of a turn key is a sixteenth of a turn, so four presses are
+exactly a right angle and Pip can always be put back square with the platforms. A key kept down
+repeats after a third of a second. With Option the steps are four times smaller, and pressing
+Option twice within 0.4 seconds turns Pip to the nearest of the four directions the levels are
+built along.
 
 The camera follows from behind and turns with Pip, with a little lag.
 
