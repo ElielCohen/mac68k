@@ -225,6 +225,10 @@ Each pixel is one byte, an index into the standard Macintosh 8-bit system colour
 - **Idle.** After 4 seconds without a change the screencast is stopped and the page is
   looked at once a second; any command wakes it.
 - A Mac that does not acknowledge a frame for 20 seconds is disconnected.
+- **Watchdog.** If the gateway's loop stops coming round for 90 seconds (a browser call
+  that never returns), the process logs where it was stuck and ends. In the container the
+  start script then stops and Docker's restart policy starts everything again; the Mac
+  reconnects by itself.
 
 ### Scrolling and reading ahead
 
@@ -337,6 +341,7 @@ the `STR ` 128 resource described above. The start page is the `START_PAGE` stri
 |---|---|
 | `Cannot reach the gateway on the other computer` | Check the address in `STR ` 128, that the gateway is running (`web gateway listening on port 6802` in its log), and that port 6802 is reachable from the Mac. |
 | `Connection to the gateway lost` again and again, and `refused <address>` in the log | The Mac's address is not in `LC_ALLOWED`, or the gateway sees another address (Docker bridge networking instead of host networking). |
+| The title stays at `Connecting to the gateway` | The gateway accepted the connection but sends nothing: it is stuck. It restarts by itself after 90 seconds (`stuck for 90 s in: ...` in the log); otherwise restart the container. |
 | `frame failed:` or `command failed:` in the log | Chromium failed on that step; the gateway carries on. Try the action again. |
 | `Not enough memory` | Raise the application's memory in its Get Info window, or quit other applications. |
 | Slow drawing | Set the screen to 256 colours with the standard palette, so the picture is copied without colour translation. Hold Caps Lock to see where the time goes. |

@@ -42,6 +42,7 @@ import select
 import socket
 import struct
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -507,14 +508,19 @@ class Browser:
             self.capturing = True
             self.stop_cast()
             try:
-                shot = self.cdp.send("Page.captureScreenshot", {
-                    "format": "png", "captureBeyondViewport": True,
-                    "clip": {"x": 0, "y": y - before, "width": w / z, "height": (b - a) / z + before + margin, "scale": 1}})
+                # With a time limit: a capture caught by a page change may never be answered.
+                shot = self.page.screenshot(
+                    type="png", full_page=True, timeout=4000, animations="allow", caret="initial", scale="css",
+                    clip={"x": 0, "y": y - before, "width": w / z, "height": (b - a) / z + before + margin})
+            except PlaywrightError as e:
+                log("read-ahead skipped:", str(e).split("\n")[0][:100])
+                self.ahead_at = now + 2
+                return None
             finally:
                 self.capturing = False
                 self.start_cast()
             skip = round(before * z)
-            px = self.pixels(shot["data"], w, b - a + skip + round(margin * z), top + a - skip, before - a / z)
+            px = self.pixels(base64.b64encode(shot), w, b - a + skip + round(margin * z), top + a - skip, before - a / z)
             self.ahead = (top + a, px[skip:skip + b - a].copy())
             return a, self.ahead[1]
         return None
@@ -607,6 +613,21 @@ class Browser:
         return out + head + b"".join(struct.pack(">HhHH", *r) for r in rects) + packed
 
 
+BEAT = [time.time(), "starting"]     # when the main loop last came round, and what it was doing
+STALL = 90                           # seconds without a round before the gateway gives up
+
+
+def watchdog():
+    """A browser call that never returns would leave the gateway listening but deaf. If the
+    main loop stops coming round, the process ends; whatever runs it (the container's
+    start script) starts it again."""
+    while True:
+        time.sleep(5)
+        if time.time() - BEAT[0] > STALL:
+            log("stuck for %d s in: %s. Stopping so that the gateway is started again." % (STALL, BEAT[1]))
+            os._exit(3)
+
+
 def serve():
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -627,7 +648,9 @@ def serve():
                 pass
         client = None
 
+    threading.Thread(target=watchdog, daemon=True).start()
     while True:
+        BEAT[0], BEAT[1] = time.time(), "waiting"
         browser.tick(client is not None)
         try:
             sock, addr = listener.accept()
@@ -678,6 +701,7 @@ def serve():
                     browser.resize(client.w, client.h)
                 elif client.w:
                     started = time.time()
+                    BEAT[1] = "command " + name
                     try:
                         browser.command(client, name, arg)
                     except Exception as e:
@@ -689,6 +713,7 @@ def serve():
                 drop("no acknowledgement")
                 continue
             if client.w and len(client.waiting) < WINDOW and len(client.out) < 2000:
+                BEAT[1] = "making a frame"
                 try:
                     msg = browser.frame(client)
                 except Exception as e:
