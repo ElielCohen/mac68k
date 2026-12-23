@@ -4,24 +4,34 @@
  * the visible part of the page as a picture and sends back clicks, typing and
  * scrolling. The gateway address is in the 'STR ' resource 128.
  *
- * One command per connection: "<width> <height> <last frame number> <COMMAND> [arguments]\n".
- * The reply is one frame: 'W' 'E', width, height (16-bit), scroll position and
- * page height (32-bit), url length and title length (16-bit), rows to move the old
- * picture by (16-bit), frame number (32-bit), flags (8-bit: 1 = come back for more,
- * 2 = a text field has the focus), the packed length (32-bit), url, title, then one byte per row (1 = changed), then the changed
- * rows together as one LZ4 block, in the standard 8-bit system colours.
+ * Live version: ONE connection stays open. The gateway sends a frame whenever the page's
+ * picture changes, holding only the rectangles that differ; this program unpacks them
+ * (68020 assembly, webfast.c), copies them into its picture and straight into screen memory,
+ * and acknowledges, which lets the next frame come. Scrolling moves the picture here at
+ * once; the gateway then sends only the rows that came into view.
+ *
+ * To the gateway, one line each: HELLO w h, GO text, CLICK x y, KEY chars, SCROLL dy (already
+ * done here), BACK, FORWARD, RELOAD, STOP, ZOOM n, ACK frame.
+ * From the gateway: 'W' 'F' frame, scroll position, page height (32-bit each), flags (8-bit:
+ * 1 = loading, 2 = a text field has the focus), SCROLL lines taken into account (16-bit),
+ * rectangles (16-bit), unpacked and packed lengths (32-bit), then x, y, width, height (16-bit)
+ * per rectangle, then their pixels as one LZ4 block; and 'W' 'T' address length, title
+ * length (8-bit), address, title.
  */
 #include <Multiverse.h>
 #include <string.h>
 #include "web_icons.h"
+#include "webfast.h"
 
 #define GATEWAY_PORT 6802
 #define DEFAULT_HOST "10.0.0.110"
-#define RCV_BUF_SIZE 16384L
+#define RCV_BUF_SIZE 49152L
 #define BAR_HEIGHT 25
 #define BUTTONS 7
-#define SCROLL_UNIT 16
+#define SCROLL_UNIT 15
 #define TMP_SLACK 4096L
+#define MAX_RECTS 200
+#define RETRY_TICKS 180
 
 enum { mApple = 128, mFile = 129, mEdit = 130 };
 
@@ -30,36 +40,34 @@ static TEHandle gURL;
 static ControlHandle gScroll;
 static Rect gBtn[BUTTONS];            /* Back, Forward, Reload, Stop, Home, zoom out, zoom in */
 static Rect gUrlRect, gPageRect;
-static Boolean gQuit, gBusy, gCancel, gUrlFocus, gHaveFrame, gCmdPending;
-static char gCmd[400];
-
-static Ptr gBuf;                 /* the page picture, gW x gH bytes */
-static Ptr gTmp;                 /* changed rows of an arriving frame, same size */
-static unsigned char gFlags[344];
+static Boolean gQuit, gUrlFocus, gHaveFrame;
 static Boolean gEditing;         /* a text field on the page has the focus */
-static Ptr gNext;                /* read-ahead: the screen one page further down */
-static unsigned long gNextSeq;   /* its frame number, 0 if none */
-static unsigned long gNextBase;  /* the frame it was fetched for */
-static long gNextScroll;
-static unsigned long gPeekTick;  /* when to fetch the read-ahead */
+static Boolean gSameColours;     /* the screen uses the picture's colours: bytes can be copied as they are */
+
+static Ptr gBuf;                 /* the page picture: 3 x gH rows of gW bytes, of which gH are shown */
+static long gView;               /* the first row shown; the rows above and below it are read ahead */
+static unsigned long gMovedTick; /* when the picture last moved */
+static Ptr gTmp;                 /* an arriving frame: packed at the end, unpacked at the start */
 static PixMap gPix;
 static short gW, gH;
 static long gScrollY, gPageH;
-static unsigned long gSeq;       /* number of the complete frame held in gBuf, 0 if none */
-static unsigned long gPollTick;  /* when to ask the gateway for an updated frame */
-static short gPolls;
+static short gRects[MAX_RECTS][4];
 
-static char gType[200];          /* keys typed into the page, sent in batches */
-static short gTypeLen;
-static unsigned long gTypeTick;
+/* Scrolls done here that the gateway may not have taken into account yet. */
+static unsigned short gScrolls;
+static long gScrollBy[32];
+
+static char gOut[1024];          /* lines waiting to be sent */
+static short gOutLen;
 
 static short gDrv;
 static StreamPtr gStream;
 static TCPiopb gPB, gRcvPB;
 static unsigned long gHost;
-static unsigned char gIn[8192];
+static unsigned char gIn[4096];
 static short gInPos, gInLen;
-static Boolean gNetFail;
+static Boolean gConnected, gPending, gNetFail, gInMessage;
+static unsigned long gRetryTick;
 
 /* ---------- helpers ---------- */
 
@@ -98,16 +106,29 @@ static void set_title(const char *text, short len)
     SetWTitle(gWin, t);
 }
 
+static void net_flush(void);
+
+/* Adds a line for the gateway; it leaves at the next turn of the main loop. */
+static void queue_line(const char *text)
+{
+    short len = (short)strlen(text);
+    if (gConnected && gOutLen + len + 1 > (short)sizeof gOut) net_flush();
+    if (!gConnected || gOutLen + len + 1 > (short)sizeof gOut) return;
+    memcpy(gOut + gOutLen, text, (size_t)len);
+    gOutLen = (short)(gOutLen + len);
+    gOut[gOutLen++] = '\n';
+}
+
 static void queue_cmd(const char *name, long value, Boolean withValue)
 {
-    char *p;
-    strcpy(gCmd, name);
+    char line[64], *p;
+    strcpy(line, name);
     if (withValue) {
-        p = gCmd + strlen(gCmd);
+        p = line + strlen(line);
         *p++ = ' ';
         fmt_num(p, value);
     }
-    gCmdPending = true;
+    queue_line(line);
 }
 
 /* TextEdit's private scrap lives in low memory: handle at 0x0AB4, length at 0x0AB0. */
@@ -130,11 +151,43 @@ static void te_from_scrap(void)
 
 /* ---------- drawing ---------- */
 
-static void draw_page(short fromRow, short toRow)
+/* Copies part of the picture to the window. When the window is in front, whole, and the
+   screen uses the same colours, the bytes go straight into screen memory. */
+static void draw_part(short x, short y, short w, short h)
 {
     Rect src, dst;
-    if (!gHaveFrame || toRow <= fromRow) return;
-    SetRect(&src, 0, fromRow, gW, toRow);
+    GDHandle gd;
+    RgnHandle vis = gWin->visRgn;
+    if (!gHaveFrame || w <= 0 || h <= 0) return;
+    gd = GetMainDevice();
+    if (gSameColours && gd && FrontWindow() == gWin && (**vis).rgnSize == 10 &&
+        (**vis).rgnBBox.left <= gPageRect.left && (**vis).rgnBBox.top <= gPageRect.top &&
+        (**vis).rgnBBox.right >= gPageRect.right && (**vis).rgnBBox.bottom >= gPageRect.bottom) {
+        PixMapHandle pm = (**gd).gdPMap;
+        Point p;
+        long rowBytes = (**pm).rowBytes & 0x3FFF;
+        p.h = (short)(gPageRect.left + x);
+        p.v = (short)(gPageRect.top + y);
+        LocalToGlobal(&p);
+        if (p.h >= (**pm).bounds.left && p.v >= (**pm).bounds.top &&
+            p.h + w <= (**pm).bounds.right && p.v + h <= (**pm).bounds.bottom &&
+            (**pm).pixelSize == 8 && (**(**pm).pmTable).ctSeed == (**gPix.pmTable).ctSeed) {
+            Rect r;
+            Point zero;
+            Byte mode = 1;
+            SetRect(&r, p.h, p.v, (short)(p.h + w), (short)(p.v + h));
+            zero.h = 0; zero.v = 0;
+            ShieldCursor(&r, zero);
+            SwapMMUMode(&mode);
+            copy_rows((unsigned char *)gBuf + (gView + y) * gW + x,
+                      (unsigned char *)(**pm).baseAddr + (long)(p.v - (**pm).bounds.top) * rowBytes + (p.h - (**pm).bounds.left),
+                      w, h, gW, rowBytes);
+            SwapMMUMode(&mode);
+            ShowCursor();
+            return;
+        }
+    }
+    SetRect(&src, x, y, (short)(x + w), (short)(y + h));
     dst = src;
     OffsetRect(&dst, gPageRect.left, gPageRect.top);
     CopyBits((BitMap *)&gPix, &gWin->portBits, &src, &dst, srcCopy, NULL);
@@ -173,7 +226,7 @@ static Boolean track_button(short i)
 static void draw_window(void)
 {
     short b;
-    Rect r;
+    Rect r, src, dst;
     SetPort(gWin);
     r = gWin->portRect;
     r.bottom = (short)(gPageRect.top - 1);
@@ -186,8 +239,18 @@ static void draw_window(void)
     TEUpdate(&gUrlRect, gURL);
     DrawControls(gWin);
     for (b = 0; b < BUTTONS; b++) draw_button(b, false);
-    if (gHaveFrame) draw_page(0, gH);
-    else EraseRect(&gPageRect);
+    r = gWin->portRect;                         /* the strip under and beside the picture */
+    r.top = gPageRect.bottom;
+    r.right = (short)(r.right - 15);
+    EraseRect(&r);
+    r = gWin->portRect;
+    r.top = gPageRect.top; r.left = gPageRect.right; r.right = (short)(r.right - 15);
+    EraseRect(&r);
+    if (gHaveFrame) {                           /* an update: only the uncovered part, so through QuickDraw */
+        SetRect(&src, 0, 0, gW, gH);
+        dst = gPageRect;
+        CopyBits((BitMap *)&gPix, &gWin->portBits, &src, &dst, srcCopy, NULL);
+    } else EraseRect(&gPageRect);
 }
 
 static void focus_url(Boolean on, Boolean selectAll)
@@ -203,6 +266,8 @@ static void focus_url(Boolean on, Boolean selectAll)
     gUrlFocus = on;
 }
 
+static void net_flush(void);
+
 static void sync_scroll(void)
 {
     long max = (gPageH - gH + SCROLL_UNIT - 1) / SCROLL_UNIT;
@@ -214,37 +279,114 @@ static void sync_scroll(void)
     SetControlValue(gScroll, (short)val);
 }
 
+/* Shows the picture from row `view` of the buffer. While that stays inside the buffer nothing
+   is copied: the rows read ahead are simply shown. Otherwise the contents move so that the
+   shown part is in the middle again, and the rows that come in are blank. The gateway keeps
+   the same buffer by the same rule, so it knows which rows are here. */
+static void set_view(long view, Boolean centre)
+{
+    long total = 3L * gH, d;
+    if (centre || view < 0 || view > 2L * gH) {
+        d = view - gH;
+        if (d >= total || d <= -total) memset(gBuf, 0, (size_t)(total * gW));
+        else if (d > 0) {
+            BlockMoveData(gBuf + d * gW, gBuf, (total - d) * gW);
+            memset(gBuf + (total - d) * gW, 0, (size_t)(d * gW));
+        } else {
+            BlockMoveData(gBuf, gBuf - d * gW, (total + d) * gW);
+            memset(gBuf, 0, (size_t)(-d * gW));
+        }
+        view = gH;
+    }
+    gView = view;
+    gPix.baseAddr = gBuf + gView * gW;
+}
+
+/* Moves the picture by dy rows at once and tells the gateway, which then sends only the
+   rows it has not sent yet. Steps are multiples of 3 rows: the page is reduced by an exact
+   ratio, and rows moved by a multiple of 3 are the very same rows after the move. */
+static void scroll_by(long dy)
+{
+    long max = gPageH - gH, to = gScrollY + dy, rows;
+    if (!gHaveFrame || !gConnected) return;
+    if (max < 0) max = 0;
+    if (to > max) to = max;
+    if (to < 0) to = 0;
+    dy = to - gScrollY;
+    dy -= dy % 3;
+    if (dy == 0) return;
+    (void)rows;
+    set_view(gView + dy, false);
+    gMovedTick = TickCount();
+    gScrollY += dy;
+    gScrolls++;
+    gScrollBy[gScrolls & 31] = dy;
+    queue_cmd("SCROLL", dy, true);
+    net_flush();                               /* the gateway gets to work while the picture moves here */
+    SetPort(gWin);
+    draw_part(0, 0, gW, gH);
+    sync_scroll();
+}
+
+static void service(void);
+
+/* Draws the part of some rows that is on screen; rows read ahead are not. */
+static void draw_rows(long x, long y, long w, long h)
+{
+    if (y < 0) { h += y; y = 0; }
+    if (y + h > gH) h = gH - y;
+    if (h > 0) draw_part((short)x, (short)y, (short)w, (short)h);
+}
+
+/* While an arrow or the grey part of the scroll bar is held: the picture moves at once and
+   the rows that come into view arrive as the mouse is still down. */
 static pascal void scroll_action(ControlHandle ctl, short part)
 {
-    short page = (short)((gH - 32) / SCROLL_UNIT);
-    short v = GetControlValue(ctl);
-    if (part == 20) v = (short)(v - 3);
-    else if (part == 21) v = (short)(v + 3);
-    else if (part == 22) v = (short)(v - page);
-    else if (part == 23) v = (short)(v + page);
+    (void)ctl;
+    if (part == 20) scroll_by(-45L);
+    else if (part == 21) scroll_by(45L);
+    else if (part == 22) scroll_by(-(long)(gH - 30));
+    else if (part == 23) scroll_by((long)(gH - 30));
     else return;
-    SetControlValue(ctl, v);
+    service();
 }
 
 /* ---------- events ---------- */
 
 static void do_menu(long choice);
 
+/* Keys for the page leave at once; several typed in a row share one line. */
 static void type_key(char ch)
 {
-    if (gTypeLen < (short)sizeof gType - 1) gType[gTypeLen++] = ch;
-    gTypeTick = (ch == '\r' || ch == 0x03 || ch == '\t') ? 0 : TickCount();
+    if (!gConnected) return;
+    if (ch == '\n') ch = '\r';
+    if (gOutLen >= 6 && gOutLen + 1 < (short)sizeof gOut && gOut[gOutLen - 1] == '\n') {
+        short i = (short)(gOutLen - 2);
+        while (i > 0 && gOut[i - 1] != '\n') i--;
+        if (strncmp(gOut + i, "KEY ", 4) == 0) {
+            gOut[gOutLen - 1] = ch;
+            gOut[gOutLen++] = '\n';
+            return;
+        }
+    }
+    if (gOutLen + 6 < (short)sizeof gOut) {
+        memcpy(gOut + gOutLen, "KEY ", 4);
+        gOut[gOutLen + 4] = ch;
+        gOut[gOutLen + 5] = '\n';
+        gOutLen = (short)(gOutLen + 6);
+    }
 }
 
 static void go_from_url(void)
 {
+    char line[400];
     long len = (**gURL).teLength;
     if (len <= 0) return;
     if (len > 380) len = 380;
-    strcpy(gCmd, "GO ");
-    memcpy(gCmd + 3, *(**gURL).hText, (size_t)len);
-    gCmd[3 + len] = 0;
-    gCmdPending = true;
+    strcpy(line, "GO ");
+    memcpy(line + 3, *(**gURL).hText, (size_t)len);
+    line[3 + len] = 0;
+    queue_line(line);
     focus_url(false, false);
 }
 
@@ -265,20 +407,19 @@ static void handle_event(EventRecord *ev)
             else {
                 Point pt = ev->where;
                 ControlHandle ctl;
-                short cpart;
+                short cpart, which;
                 SetPort(gWin);
                 GlobalToLocal(&pt);
-                short which;
                 cpart = FindControl(pt, gWin, &ctl);
                 for (which = 0; which < BUTTONS; which++)
                     if (PtInRect(pt, &gBtn[which])) break;
                 if (which < BUTTONS) {
                     if (track_button(which)) {
-                        if (which == 0) queue_cmd("BACK", 0, false);
-                        else if (which == 1) queue_cmd("FORWARD", 0, false);
-                        else if (which == 2) queue_cmd("RELOAD", 0, false);
-                        else if (which == 3) gCancel = true;
-                        else if (which == 4) queue_cmd("GO about:start", 0, false);
+                        if (which == 0) queue_line("BACK");
+                        else if (which == 1) queue_line("FORWARD");
+                        else if (which == 2) queue_line("RELOAD");
+                        else if (which == 3) queue_line("STOP");
+                        else if (which == 4) queue_line("GO about:start");
                         else if (which == 5) queue_cmd("ZOOM", -1, true);
                         else if (which == 6) queue_cmd("ZOOM", 1, true);
                     }
@@ -286,19 +427,20 @@ static void handle_event(EventRecord *ev)
                     focus_url(true, false);
                     TEClick(pt, (ev->modifiers & shiftKey) != 0, gURL);
                 } else if (PtInRect(pt, &gPageRect)) {
-                    char *p;
+                    char line[40], *p;
                     focus_url(false, false);
-                    strcpy(gCmd, "CLICK ");
-                    p = fmt_num(gCmd + 6, pt.h - gPageRect.left);
+                    strcpy(line, "CLICK ");
+                    p = fmt_num(line + 6, pt.h - gPageRect.left);
                     *p++ = ' ';
                     fmt_num(p, pt.v - gPageRect.top);
-                    gCmdPending = true;
+                    queue_line(line);
+                    net_flush();
                 } else if (cpart && ctl == gScroll) {
                     short before = GetControlValue(ctl);
                     if (cpart == 129) TrackControl(ctl, pt, NULL);
                     else TrackControl(ctl, pt, (ControlActionUPP)scroll_action);
-                    if (GetControlValue(ctl) != before)
-                        queue_cmd("SCROLLTO", (long)GetControlValue(ctl) * SCROLL_UNIT, true);
+                    if (cpart == 129 && GetControlValue(ctl) != before)
+                        scroll_by((long)GetControlValue(ctl) * SCROLL_UNIT - gScrollY);
                 }
             }
         }
@@ -307,17 +449,17 @@ static void handle_event(EventRecord *ev)
     case autoKey:
         ch = (char)(ev->message & charCodeMask);
         if (ev->modifiers & cmdKey) {
-            if (ch == '.') gCancel = true;
+            if (ch == '.') queue_line("STOP");
             else if (ev->what == keyDown) do_menu(MenuKey(ch));
-        } else if (ch == 0x0B) queue_cmd("SCROLL", -(long)(gH - 32), true);       /* page up */
-        else if (ch == 0x0C) queue_cmd("SCROLL", (long)(gH - 32), true);          /* page down */
+        } else if (ch == 0x0B) scroll_by(-(long)(gH - 30));                       /* page up */
+        else if (ch == 0x0C) scroll_by((long)(gH - 30));                          /* page down */
         else if (gUrlFocus) {
             if (ch == '\r' || ch == 0x03) go_from_url();
             else { SetPort(gWin); if ((**gURL).teLength < 380 || ch == 0x08) TEKey(ch, gURL); }
-        } else if (ch == 0x1E) queue_cmd("SCROLL", -64L, true);                   /* up arrow */
-        else if (ch == 0x1F) queue_cmd("SCROLL", 64L, true);                      /* down arrow */
-        else if (ch == ' ' && gTypeLen == 0 && (!gEditing || (ev->modifiers & optionKey)))
-            queue_cmd("SCROLL", (ev->modifiers & shiftKey) ? -(long)(gH - 32) : (long)(gH - 32), true);
+        } else if (ch == 0x1E && !gEditing) scroll_by(-45L);                      /* up arrow */
+        else if (ch == 0x1F && !gEditing) scroll_by(45L);                         /* down arrow */
+        else if (ch == ' ' && (!gEditing || (ev->modifiers & optionKey)))
+            scroll_by((ev->modifiers & shiftKey) ? -(long)(gH - 30) : (long)(gH - 30));
         else type_key(ch);
         break;
     case updateEvt:
@@ -331,7 +473,6 @@ static void handle_event(EventRecord *ev)
             SetPort(gWin);
             if (gUrlFocus) { if (ev->modifiers & activeFlag) TEActivate(gURL); else TEDeactivate(gURL); }
             HiliteControl(gScroll, (ev->modifiers & activeFlag) ? 0 : 255);
-
         }
         break;
     default:
@@ -348,10 +489,10 @@ static void do_menu(long choice)
         OpenDeskAcc(name);
     } else if (menu == mFile) {
         if (item == 1) focus_url(true, true);
-        else if (item == 2) queue_cmd("RELOAD", 0, false);
-        else if (item == 4) queue_cmd("BACK", 0, false);
-        else if (item == 5) queue_cmd("FORWARD", 0, false);
-        else if (item == 6) queue_cmd("GO about:start", 0, false);
+        else if (item == 2) queue_line("RELOAD");
+        else if (item == 4) queue_line("BACK");
+        else if (item == 5) queue_line("FORWARD");
+        else if (item == 6) queue_line("GO about:start");
         else if (item == 8) queue_cmd("ZOOM", 1, true);
         else if (item == 9) queue_cmd("ZOOM", -1, true);
         else if (item == 11) gQuit = true;
@@ -402,10 +543,15 @@ static OSErr net_open(void)
     return err;
 }
 
-static void net_abort(void)
+static void net_drop(void)
 {
     memset(&gPB, 0, sizeof gPB);
-    tcp_call(&gPB, TCPAbort, false);
+    tcp_call(&gPB, TCPAbort, false);          /* also ends a receive that is waiting */
+    gConnected = false;
+    gPending = false;
+    gInPos = gInLen = 0;
+    gOutLen = 0;
+    gRetryTick = TickCount() + RETRY_TICKS;
 }
 
 static OSErr net_send(const char *data, unsigned short len)
@@ -416,7 +562,7 @@ static OSErr net_send(const char *data, unsigned short len)
     wds[1].length = 0;
     wds[1].ptr = NULL;
     memset(&gPB, 0, sizeof gPB);
-    gPB.csParam.send.ulpTimeoutValue = 30;
+    gPB.csParam.send.ulpTimeoutValue = 20;
     gPB.csParam.send.ulpTimeoutAction = 1;
     gPB.csParam.send.validityFlags = 0xC0;
     gPB.csParam.send.pushFlag = 1;
@@ -424,23 +570,83 @@ static OSErr net_send(const char *data, unsigned short len)
     return tcp_call(&gPB, TCPSend, false);
 }
 
-/* Refills the input buffer; events keep being handled while waiting. */
+static void net_flush(void)
+{
+    if (gConnected && gOutLen > 0) {
+        short len = gOutLen;
+        gOutLen = 0;
+        if (net_send(gOut, (unsigned short)len) != noErr) gNetFail = true;
+    }
+}
+
+static void net_connect(void)
+{
+    char line[40], *p;
+    OSErr err;
+    set_title("Connecting to the gateway", 25);
+    memset(&gPB, 0, sizeof gPB);
+    gPB.csParam.open.ulpTimeoutValue = 6;
+    gPB.csParam.open.ulpTimeoutAction = 1;
+    gPB.csParam.open.validityFlags = 0xC0;
+    gPB.csParam.open.remoteHost = gHost;
+    gPB.csParam.open.remotePort = GATEWAY_PORT;
+    err = tcp_call(&gPB, TCPActiveOpen, false);
+    if (err != noErr) {
+        net_drop();
+        set_title("Cannot reach the gateway on the other computer", 46);
+        return;
+    }
+    gConnected = true;
+    gNetFail = false;
+    gPending = false;
+    gInPos = gInLen = 0;
+    gScrolls = 0;
+    memset(gBuf, 0, (size_t)(3L * gW * gH));
+    set_view(gH, false);
+    strcpy(line, "HELLO ");
+    p = fmt_num(line + 6, gW);
+    *p++ = ' ';
+    fmt_num(p, gH);
+    queue_line(line);
+    net_flush();
+}
+
+static void rcv_start(Ptr buf, unsigned short len)
+{
+    memset(&gRcvPB, 0, sizeof gRcvPB);
+    gRcvPB.csParam.receive.rcvBuff = buf;
+    gRcvPB.csParam.receive.rcvBuffLen = len;
+    tcp_call(&gRcvPB, TCPRcv, true);
+    gPending = true;
+}
+
+/* Waits for the receive under way; events keep being handled when the wait drags on. */
+static Boolean rcv_wait(void)
+{
+    unsigned long next = TickCount() + 4, giveUp = TickCount() + 1800;
+    while (gRcvPB.ioResult == 1) {
+        if (gQuit || TickCount() > giveUp) { gNetFail = true; return false; }
+        if (TickCount() >= next) { pump(0); next = TickCount() + 4; }
+    }
+    gPending = false;
+    if (gRcvPB.ioResult != noErr) { gNetFail = true; return false; }
+    return true;
+}
+
+/* True when bytes from the gateway are waiting; never blocks. */
+static Boolean net_poll(void)
+{
+    if (gInPos < gInLen) return true;
+    if (!gPending) rcv_start((Ptr)gIn, sizeof gIn);
+    if (gRcvPB.ioResult == 1) return false;
+    return true;
+}
+
 static Boolean net_fill(void)
 {
     if (gNetFail) return false;
-    memset(&gRcvPB, 0, sizeof gRcvPB);
-    gRcvPB.csParam.receive.rcvBuff = (Ptr)gIn;
-    gRcvPB.csParam.receive.rcvBuffLen = sizeof gIn;
-    tcp_call(&gRcvPB, TCPRcv, true);
-    {
-        /* Data usually arrives within a moment: watch for it closely, and hand time to
-           the rest of the system only when the wait drags on. */
-        unsigned long next = TickCount() + 6;
-        while (gRcvPB.ioResult == 1 && !gCancel && !gQuit) {
-            if (TickCount() >= next) { pump(0); next = TickCount() + 6; }
-        }
-    }
-    if (gRcvPB.ioResult != noErr) { gNetFail = true; return false; }
+    if (!gPending) rcv_start((Ptr)gIn, sizeof gIn);
+    if (!rcv_wait()) return false;
     gInPos = 0;
     gInLen = (short)gRcvPB.csParam.receive.rcvBuffLen;
     return gInLen > 0;
@@ -452,16 +658,26 @@ static unsigned char get_byte(void)
     return gIn[gInPos++];
 }
 
+/* Reads n bytes. What the small buffer already holds is copied; the rest is received
+   straight into place. */
 static void get_bytes(unsigned char *dst, long n)
 {
-    while (n > 0) {
-        long have = gInLen - gInPos;
-        if (have <= 0) { if (!net_fill()) return; continue; }
-        if (have > n) have = n;
+    long have = gInLen - gInPos;
+    if (have > n) have = n;
+    if (have > 0) {
         BlockMoveData(gIn + gInPos, dst, have);
         gInPos = (short)(gInPos + have);
         dst += have;
         n -= have;
+    }
+    while (n > 0 && !gNetFail) {
+        long got;
+        rcv_start((Ptr)dst, (unsigned short)(n > 32000 ? 32000 : n));
+        if (!rcv_wait()) return;
+        got = gRcvPB.csParam.receive.rcvBuffLen;
+        if (got <= 0) { gNetFail = true; return; }
+        dst += got;
+        n -= got;
     }
 }
 
@@ -472,203 +688,130 @@ static long get_num(short bytes)
     return v;
 }
 
-/* Unpacks one LZ4 block. Kept free of anything but the copying itself: on this
-   processor every extra step per sequence shows. */
-static Boolean lz4_unpack(register unsigned char *ip, unsigned char *iend,
-                          register unsigned char *op, unsigned char *oend)
+/* Takes one message from the gateway and acts on it. */
+static void read_message(void)
 {
-    register unsigned char *src;
-    register unsigned long len;
-    register unsigned short token, b;
-    unsigned char *obase = op;
-
-    for (;;) {
-        token = *ip++;
-        len = token >> 4;
-        if (len) {
-            if (len == 15) do { b = *ip++; len += b; } while (b == 255);
-            if (len > (unsigned long)(oend - op)) return false;
-            while (len >= 4) { *(unsigned long *)op = *(unsigned long *)ip; op += 4; ip += 4; len -= 4; }
-            while (len) { *op++ = *ip++; len--; }
-        }
-        if (op >= oend) return true;
-        if (ip >= iend) return false;
-        b = *ip++;
-        b = (unsigned short)(b | (*ip++ << 8));
-        len = token & 15;
-        if (len == 15) { register unsigned short c; do { c = *ip++; len += c; } while (c == 255); }
-        len += 4;
-        src = op - b;
-        if (b == 0 || src < obase || len > (unsigned long)(oend - op)) return false;
-        if (b >= 4) {
-            while (len >= 4) { *(unsigned long *)op = *(unsigned long *)src; op += 4; src += 4; len -= 4; }
-            while (len) { *op++ = *src++; len--; }
-        } else if (b == 1) {
-            register unsigned long v = *src;
-            v |= v << 8;
-            v |= v << 16;
-            while (len >= 4) { *(unsigned long *)op = v; op += 4; len -= 4; }
-            while (len) { *op++ = (unsigned char)v; len--; }
-        } else do { *op++ = *src++; } while (--len);
-    }
-}
-
-/* Sends one command and shows the frame that comes back. */
-enum { kNormal = 0, kQuiet = 1, kPeek = 2 };
-
-static void request(const char *cmd, short mode)
-{
-    Boolean quiet = mode != kNormal, peek = mode == kPeek;
-    long scrollY, pageH;
-    Ptr target = peek ? gNext : gBuf;
-    char line[440], text[256], *p;
-    short w, h, urlLen, titleLen, row, shift;
-    unsigned long newSeq;
-    Boolean more;
-    long packedLen;
-    unsigned long tStart = TickCount(), tNet = 0, tUnpack = 0, tDraw;
-    OSErr err;
-
-    gPollTick = 0;
-    gPeekTick = 0;
-    if (!gStream) { set_title("MacTCP is not available", 23); return; }
-    p = fmt_num(line, gW);
-    *p++ = ' ';
-    p = fmt_num(p, gH);
-    *p++ = ' ';
-    p = fmt_num(p, (long)gSeq);
-    *p++ = ' ';
-    strcpy(p, cmd);
-    p += strlen(p);
-    *p++ = '\n';
-
-    if (!quiet) SetCursor(*GetCursor(watchCursor));
-    memset(&gPB, 0, sizeof gPB);
-    gPB.csParam.open.ulpTimeoutValue = 15;
-    gPB.csParam.open.ulpTimeoutAction = 1;
-    gPB.csParam.open.validityFlags = 0xC0;
-    gPB.csParam.open.remoteHost = gHost;
-    gPB.csParam.open.remotePort = GATEWAY_PORT;
-    err = tcp_call(&gPB, TCPActiveOpen, false);
-    if (err == noErr) err = net_send(line, (unsigned short)(p - line));
-    if (err != noErr) {
-        net_abort();
-        InitCursor();
-        set_title("Cannot reach the gateway on the other computer", 46);
-        return;
-    }
-    gInPos = gInLen = 0;
-    gNetFail = false;
-    if (get_byte() != 'W' || get_byte() != 'E') gNetFail = true;
-    w = (short)get_num(2);
-    h = (short)get_num(2);
-    scrollY = get_num(4);
-    pageH = get_num(4);
-    urlLen = (short)get_num(2);
-    titleLen = (short)get_num(2);
-    shift = (short)get_num(2);
-    newSeq = (unsigned long)get_num(4);
-    row = get_byte();
-    more = (row & 1) != 0;
-    if (!peek) gEditing = (row & 2) != 0;
-    packedLen = get_num(4);
-    if (shift <= -gH || shift >= gH) gNetFail = true;
-    if (gNetFail || w != gW || h != gH || urlLen < 0 || urlLen > 255 || titleLen < 0 || titleLen > 255) {
-        net_abort();
-        InitCursor();
-        if (!gCancel && !peek) set_title("No answer from the gateway", 26);
-        return;
-    }
-    if (peek && (newSeq == 0 || packedLen <= 0)) { net_abort(); return; }   /* nothing further down */
-    get_bytes((unsigned char *)text, urlLen);
-    SetPort(gWin);
-    if (!gUrlFocus && !gNetFail && !peek) {
-        TESetText(text, urlLen, gURL);
-        EraseRect(&gUrlRect);
-        TEUpdate(&gUrlRect, gURL);
-    }
-    get_bytes((unsigned char *)text, titleLen);
-    if (!gNetFail && !peek) set_title(text, titleLen);
-
-    if (peek) shift = 0;
-    else {
-        gScrollY = scrollY;
-        gPageH = pageH;
-        gHaveFrame = true;
-        gSeq = 0;                              /* the picture is in flux until complete */
-    }
-    if (shift > 0)
-        memmove(gBuf, gBuf + (long)shift * gW, (size_t)((long)(gH - shift) * gW));
-    else if (shift < 0)
-        memmove(gBuf + (long)(-shift) * gW, gBuf, (size_t)((long)(gH + shift) * gW));
-    get_bytes(gFlags, gH);
-    {
-        long total = 0;
-        short first = -1, last = -1;
-        for (row = 0; row < gH; row++)
-            if (gFlags[row]) { total += gW; if (first < 0) first = row; last = row; }
-        if (total > 0 && !gNetFail) {
-            /* The changed rows arrive as one LZ4 block. It is read into the end of gTmp
-               and unpacked towards its start, which is safe with the slack it has. */
-            unsigned char *packed = (unsigned char *)gTmp + (long)gW * gH + TMP_SLACK - packedLen;
-            if (packedLen <= 0 || packedLen > (long)gW * gH + TMP_SLACK / 2) gNetFail = true;
-            else {
-                tUnpack = TickCount();
-                get_bytes(packed, packedLen);
-                tNet = TickCount() - tUnpack;
-                tUnpack = TickCount();
-                if (peek && !gNetFail) {
-                    /* Unpacking takes most of a second: give way if the user has acted. */
-                    EventRecord ev;
-                    if (EventAvail(mDownMask | keyDownMask | autoKeyMask, &ev)) { net_abort(); return; }
-                }
-                if (gNetFail || !lz4_unpack(packed, packed + packedLen, (unsigned char *)gTmp,
-                                            (unsigned char *)gTmp + total)) gNetFail = true;
-                else {
-                    unsigned char *from = (unsigned char *)gTmp;
-                    for (row = first; row <= last; row++)
-                        if (gFlags[row]) {
-                            BlockMoveData(from, target + (long)row * gW, gW);
-                            from += gW;
-                        }
-                }
-                tUnpack = TickCount() - tUnpack;
-            }
-        }
-        if (peek) {
-            net_abort();
-            if (!gNetFail && total == (long)gW * gH) {
-                gNextSeq = newSeq;
-                gNextBase = gSeq;
-                gNextScroll = scrollY;
-            }
-            return;
-        }
+    unsigned char a = get_byte(), b = get_byte();
+    if (gNetFail) return;
+    if (a == 'W' && b == 'T') {
+        static char url[256], title[256];
+        short urlLen = get_byte(), titleLen = get_byte();
+        get_bytes((unsigned char *)url, urlLen);
+        get_bytes((unsigned char *)title, titleLen);
+        if (gNetFail) return;
         SetPort(gWin);
-        tDraw = TickCount();
-        if (!gNetFail) {
-            if (shift != 0) draw_page(0, gH);
-            else if (first >= 0) draw_page(first, (short)(last + 1));
+        if (!gUrlFocus) {
+            TESetText(url, urlLen, gURL);
+            EraseRect(&gUrlRect);
+            TEUpdate(&gUrlRect, gURL);
         }
-        if (!gNetFail && !quiet && (*(unsigned char *)0x17B & 2)) {
-            /* Caps Lock down: the title shows ticks spent in total, receiving,
-               unpacking and drawing, for tuning. */
-            char tt[60], *q;
-            q = fmt_num(tt, (long)(TickCount() - tStart)); *q++ = ' ';
+        set_title(title, titleLen);
+    } else if (a == 'W' && b == 'F') {
+        unsigned long seq = (unsigned long)get_num(4), t0 = TickCount(), tNet, tUnpack;
+        long scrollY = get_num(4), pageH = get_num(4), rawLen, packedLen, shift = 0;
+        short flags = get_byte(), i, nrect;
+        unsigned short seen = (unsigned short)get_num(2), behind;
+        unsigned char *from;
+        char line[64];
+        nrect = (short)get_num(2);
+        rawLen = get_num(4);
+        packedLen = get_num(4);
+        if (gNetFail || nrect < 0 || nrect > MAX_RECTS || rawLen < 0 || rawLen > (long)gW * gH ||
+            packedLen < 0 || packedLen > (long)gW * gH + TMP_SLACK / 2) { gNetFail = true; return; }
+        for (i = 0; i < nrect; i++) {
+            gRects[i][0] = (short)get_num(2); gRects[i][1] = (short)get_num(2);
+            gRects[i][2] = (short)get_num(2); gRects[i][3] = (short)get_num(2);
+        }
+        from = (unsigned char *)gTmp + (long)gW * gH + TMP_SLACK - packedLen;
+        get_bytes(from, packedLen);
+        tNet = TickCount() - t0;
+        if (gNetFail) return;
+        /* Scrolls done here since the gateway made this frame: its rectangles are moved by as much. */
+        behind = (unsigned short)(gScrolls - seen);
+        if (behind > 30) { gNetFail = true; return; }
+        while (behind) { shift += gScrollBy[(gScrolls - behind + 1) & 31]; behind--; }
+        if (flags & 8) {
+            /* A new page: the rows read ahead belong to the old one. Everything but what the
+               gateway saw on screen when it made this frame is blanked. */
+            long keep0 = gView - shift, keep1 = keep0 + gH, total = 3L * gH;
+            if (keep0 < 0) keep0 = 0;
+            if (keep1 > total) keep1 = total;
+            if (keep1 <= keep0) memset(gBuf, 0, (size_t)(total * gW));
+            else {
+                memset(gBuf, 0, (size_t)(keep0 * gW));
+                memset(gBuf + keep1 * gW, 0, (size_t)((total - keep1) * gW));
+            }
+        }
+        if ((flags & 4) && shift == 0 && nrect > 0 && gRects[0][0] == 0 && gRects[0][2] == gW &&
+            gView + gRects[0][1] >= 0 && (gView + gRects[0][1]) * gW + rawLen <= 3L * gW * gH && rawLen % gW == 0) {
+            /* Whole rows that follow one another, and nothing has moved since: unpack them
+               straight into the picture and draw them in one go. */
+            unsigned char *to = (unsigned char *)gBuf + (gView + gRects[0][1]) * gW;
+            if (!lz4_unpack(from, from + packedLen, to, to + rawLen)) { gNetFail = true; return; }
+            tUnpack = TickCount() - t0 - tNet;
+            gRects[0][3] = (short)(rawLen / gW);
+            nrect = -1;
+        } else {
+            if (rawLen > 0 && !lz4_unpack(from, from + packedLen, (unsigned char *)gTmp, (unsigned char *)gTmp + rawLen)) {
+                gNetFail = true;
+                return;
+            }
+            tUnpack = TickCount() - t0 - tNet;
+        }
+        gHaveFrame = true;
+        gEditing = (flags & 2) != 0;
+        gPageH = pageH;
+        gScrollY = scrollY + shift;
+        SetPort(gWin);
+        from = (unsigned char *)gTmp;
+        if (nrect < 0) draw_rows(0, gRects[0][1], gW, gRects[0][3]);
+        for (i = 0; i < nrect; i++) {
+            long x = gRects[i][0], y = gRects[i][1], w = gRects[i][2], h = gRects[i][3], skip = 0;
+            unsigned char *px = from;
+            from += w * h;
+            if (w <= 0 || h <= 0 || x < 0 || x + w > gW || y < -3L * gH || y > 3L * gH || h > 3L * gH ||
+                from > (unsigned char *)gTmp + rawLen) { gNetFail = true; return; }
+            y += gView - shift;                       /* now a row of the buffer */
+            if (y < 0) { skip = -y; y = 0; }
+            if (y + (h - skip) > 3L * gH) h = 3L * gH - y + skip;
+            if (h - skip <= 0) continue;
+            copy_rows(px + skip * w, (unsigned char *)gBuf + y * gW + x, w, h - skip, w, gW);
+            draw_rows(x, y - gView, w, h - skip);
+        }
+        {
+            /* The acknowledgement also says how many ticks went into receiving, unpacking
+               and drawing: the gateway can log them when tuning. */
+            char *q;
+            strcpy(line, "ACK ");
+            q = fmt_num(line + 4, (long)seq); *q++ = ' ';
             q = fmt_num(q, (long)tNet); *q++ = ' ';
             q = fmt_num(q, (long)tUnpack); *q++ = ' ';
-            q = fmt_num(q, (long)(TickCount() - tDraw));
+            fmt_num(q, (long)(TickCount() - t0 - tNet - tUnpack));
+        }
+        queue_line(line);
+        net_flush();
+        sync_scroll();
+        if (*(unsigned char *)0x17B & 2) {
+            /* Caps Lock down: the title shows ticks spent receiving, unpacking and drawing,
+               and the bytes received, for tuning. */
+            char tt[60], *q;
+            q = fmt_num(tt, (long)tNet); *q++ = ' ';
+            q = fmt_num(q, (long)tUnpack); *q++ = ' ';
+            q = fmt_num(q, (long)(TickCount() - t0 - tNet - tUnpack)); *q++ = ' ';
+            q = fmt_num(q, packedLen);
             set_title(tt, (short)(q - tt));
         }
-    }
-    net_abort();
-    if (!gNetFail) {
-        gSeq = newSeq;
-        if (more && gPolls < 10) { gPolls++; gPollTick = TickCount() + 30; }
-        else if (gNext && (gNextSeq == 0 || gNextBase != gSeq)) gPeekTick = TickCount() + 15;
-    }
-    sync_scroll();
-    if (!quiet) InitCursor();
+    } else gNetFail = true;
+}
+
+/* One turn of the conversation with the gateway: send what is waiting, take what has come. */
+static void service(void)
+{
+    if (!gConnected || gInMessage) return;
+    gInMessage = true;
+    net_flush();
+    if (!gNetFail && net_poll()) read_message();
+    gInMessage = false;
 }
 
 /* ---------- main ---------- */
@@ -708,8 +851,10 @@ int main(void)
     TextFont(3);
     TextSize(9);
 
-    gW = (short)((gWin->portRect.right - 15) & ~1);
-    gH = (short)(gWin->portRect.bottom - BAR_HEIGHT);
+    /* Multiples of 12 and 3, as the gateway wants them (it reduces the page by an exact ratio). */
+    gW = (short)((gWin->portRect.right - 15) / 12 * 12);
+    gH = (short)((gWin->portRect.bottom - BAR_HEIGHT) / 3 * 3);
+    if (gW > 504) gW = 504;
     if (gH > 342) gH = 342;
     SetRect(&gPageRect, 0, BAR_HEIGHT, gW, BAR_HEIGHT + gH);
     {
@@ -733,12 +878,12 @@ int main(void)
     sb.bottom = (short)(sb.bottom + 1);
     gScroll = NewControl(gWin, &sb, "\p", true, 0, 0, 0, scrollBarProc, 0);
 
-    gBuf = NewPtrClear((long)gW * gH);
-    gTmp = NewPtr((long)gW * gH + TMP_SLACK);
+    gBuf = NewPtrClear(3L * gW * gH);
+    gTmp = NewPtrClear((long)gW * gH + TMP_SLACK + 16);    /* 16 blank bytes end a damaged block */
     if (!gTmp) gBuf = NULL;
-    else gNext = NewPtr((long)gW * gH);       /* optional: without it there is no read-ahead */
     memset(&gPix, 0, sizeof gPix);
-    gPix.baseAddr = gBuf;
+    gView = gH;
+    gPix.baseAddr = gBuf + gView * gW;
     gPix.rowBytes = (short)(gW | 0x8000);
     SetRect(&gPix.bounds, 0, 0, gW, gH);
     gPix.hRes = 0x00480000L;
@@ -760,7 +905,7 @@ int main(void)
                 RGBColor a = (**scr).ctTable[i].rgb, b = (**own).ctTable[i].rgb;
                 if (a.red != b.red || a.green != b.green || a.blue != b.blue) same = false;
             }
-            if (same) (**own).ctSeed = (**scr).ctSeed;
+            if (same) { (**own).ctSeed = (**scr).ctSeed; gSameColours = true; }
         }
     }
 
@@ -774,66 +919,27 @@ int main(void)
 
     draw_window();
     if (!gBuf) set_title("Not enough memory", 17);
-    else if (net_open() != noErr) set_title("MacTCP could not be opened", 26);
-    else queue_cmd("FRAME", 0, false);
+    else if (net_open() != noErr) { set_title("MacTCP could not be opened", 26); gBuf = NULL; }
 
     while (!gQuit) {
-        pump(gCmdPending || gTypeLen || gPollTick || gPeekTick ? 1 : 10);
-        if (gBusy || !gBuf) continue;
-        if (gTypeLen && (TickCount() - gTypeTick > 40 || gTypeLen > 150)) {
-            char cmd[220];
-            strcpy(cmd, "TYPE ");
-            memcpy(cmd + 5, gType, (size_t)gTypeLen);
-            cmd[5 + gTypeLen] = 0;
-            gTypeLen = 0;
-            gBusy = true;
-            gPolls = 0;
-            request(cmd, kQuiet);
-            gBusy = false;
-            gCancel = false;
-        } else if (gCmdPending && !gTypeLen) {
-            char cmd[400];
-            strcpy(cmd, gCmd);
-            gCmdPending = false;
-            gBusy = true;
-            gPolls = 0;
-            {
-                char page[24], *q;
-                short mode = kNormal;
-                strcpy(page, "SCROLL ");
-                q = fmt_num(page + 7, (long)(gH - 32));
-                if (gNext && gNextSeq && gNextBase == gSeq && gSeq && strcmp(cmd, page) == 0) {
-                    /* The next screen is already here: show it now, then let the gateway
-                       catch up and send whatever differs. */
-                    Ptr swap = gBuf;
-                    gBuf = gNext;
-                    gNext = swap;
-                    gPix.baseAddr = gBuf;
-                    gScrollY = gNextScroll;
-                    gSeq = gNextSeq;
-                    gNextSeq = 0;
-                    SetPort(gWin);
-                    draw_page(0, gH);
-                    sync_scroll();
-                    mode = kQuiet;
-                }
-                request(cmd, mode);
-            }
-            gBusy = false;
-            gCancel = false;
-        } else if (gPollTick && TickCount() >= gPollTick) {
-            gBusy = true;                      /* the page was still loading: fetch what changed */
-            request("FRAME", kQuiet);
-            gBusy = false;
-            gCancel = false;
-        } else if (gPeekTick && TickCount() >= gPeekTick) {
-            char peekCmd[24];
-            strcpy(peekCmd, "PEEK ");
-            fmt_num(peekCmd + 5, (long)(gH - 32));
-            gBusy = true;                      /* idle: fetch the next screen ahead of time */
-            request(peekCmd, kPeek);
-            gBusy = false;
-            gCancel = false;
+        pump(gConnected ? 0 : 10);
+        if (!gBuf) continue;
+        if (!gConnected) {
+            if (TickCount() >= gRetryTick) net_connect();
+            continue;
+        }
+        service();
+        if (gView != gH && !Button() && TickCount() - gMovedTick > 30) {
+            /* Scrolling has stopped: put the shown part back in the middle, so that there
+               is as much read ahead above as below. The gateway does the same. */
+            set_view(gView, true);
+            gScrolls++;
+            gScrollBy[gScrolls & 31] = 0;
+            queue_line("CENTER");
+        }
+        if (gNetFail) {
+            net_drop();
+            set_title("Connection to the gateway lost", 30);
         }
     }
     if (gStream) {

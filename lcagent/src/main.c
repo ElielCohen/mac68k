@@ -10,7 +10,7 @@
 #include <Multiverse.h>
 #include <string.h>
 
-#define AGENT_VERSION "9"
+#define AGENT_VERSION "12"
 #define AGENT_PORT 6800
 
 #define RCV_BUF_SIZE 16384L
@@ -411,6 +411,96 @@ static void cmd_get(const char *path, const char *fork)
     FSClose(ref);
 }
 
+/* Marks the folder holding `spec` as changed just now, which makes the Finder read it again:
+   new files, new names and new icons then show without anybody closing the window. */
+static void touch_parent(const FSSpec *spec)
+{
+    CInfoPBRec pb;
+    Str63 name;
+    memset(&pb, 0, sizeof pb);
+    name[0] = 0;
+    pb.dirInfo.ioNamePtr = name;
+    pb.dirInfo.ioVRefNum = spec->vRefNum;
+    pb.dirInfo.ioDrDirID = spec->parID;
+    pb.dirInfo.ioFDirIndex = -1;
+    if (PBGetCatInfoSync(&pb) != noErr) return;
+    pb.dirInfo.ioDrDirID = spec->parID;
+    GetDateTime(&pb.dirInfo.ioDrMdDat);
+    PBSetCatInfoSync(&pb);
+}
+
+/* Enters an application's icons in the disk's desktop database, which is where the Finder
+   looks for them. The Finder only does this itself for files it sees arrive in certain ways;
+   an application written here fork by fork would keep the plain application icon. */
+static void register_app(const FSSpec *spec, OSType creator)
+{
+    static const struct { OSType type; SignedByte kind; long size; } kIcons[6] = {
+        { 0x49434E23L, 1, 256 }, { 0x69636C34L, 2, 512 }, { 0x69636C38L, 3, 1024 },
+        { 0x69637323L, 4, 64 }, { 0x69637334L, 5, 128 }, { 0x69637338L, 6, 256 } };
+    DTPBRec dt;
+    short ref, saved = CurResFile(), i;
+    memset(&dt, 0, sizeof dt);
+    dt.ioVRefNum = spec->vRefNum;
+    if (PBDTGetPath(&dt) != noErr) return;
+    ref = FSpOpenResFile((FSSpecPtr)spec, fsRdPerm);
+    if (ref != -1) {
+        for (i = 0; i < 6; i++) {
+            Handle h = Get1Resource(kIcons[i].type, 128);
+            if (h && GetHandleSize(h) >= kIcons[i].size) {
+                HLock(h);
+                dt.ioTagInfo = 0;
+                dt.ioDTBuffer = *h;
+                dt.ioDTReqCount = kIcons[i].size;
+                dt.ioIconType = kIcons[i].kind;
+                dt.ioFileCreator = creator;
+                dt.ioFileType = 0x4150504CL;
+                PBDTAddIconSync(&dt);
+                HUnlock(h);
+            }
+        }
+        CloseResFile(ref);
+        UseResFile(saved);
+    }
+    dt.ioNamePtr = (StringPtr)spec->name;
+    dt.ioDirID = spec->parID;
+    dt.ioFileCreator = creator;
+    PBDTAddAPPLSync(&dt);
+    PBDTFlushSync(&dt);
+}
+
+static void cmd_icon(const char *path)
+{
+    FSSpec spec;
+    FInfo info;
+    OSErr err = make_spec(path, &spec);
+    if (err == noErr) err = FSpGetFInfo(&spec, &info);
+    if (err != noErr) { reply_err(err, "icon"); return; }
+    if (info.fdType == 0x4150504CL) {
+        info.fdFlags = (unsigned short)((info.fdFlags | 0x2000) & ~0x0100);
+        FSpSetFInfo(&spec, &info);
+        register_app(&spec, info.fdCreator);
+        touch_parent(&spec);
+    }
+    {
+        /* Report what the desktop database now holds for this creator. */
+        DTPBRec dt;
+        char icon[256];
+        OSErr e1, e2;
+        memset(&dt, 0, sizeof dt);
+        dt.ioVRefNum = spec.vRefNum;
+        e1 = PBDTGetPath(&dt);
+        dt.ioDTBuffer = icon;
+        dt.ioDTReqCount = 256;
+        dt.ioIconType = 1;
+        dt.ioFileCreator = info.fdCreator;
+        dt.ioFileType = 0x4150504CL;
+        e2 = PBDTGetIconSync(&dt);
+        out_s("OK path "); out_n(e1); out_s(" ref "); out_n(dt.ioDTRefNum);
+        out_s(" icon "); out_n(e2); out_s(" size "); out_n(dt.ioDTActCount);
+        out_s(" flags "); out_hex(info.fdFlags); out_c('\n');
+    }
+}
+
 static void cmd_put(const char *path, const char *fork, long size, long type, long creator)
 {
     FSSpec spec;
@@ -435,10 +525,17 @@ static void cmd_put(const char *path, const char *fork, long size, long type, lo
     if (err == noErr && (type || creator) && FSpGetFInfo(&spec, &info) == noErr) {
         if (type) info.fdType = (OSType)type;
         if (creator) info.fdCreator = (OSType)creator;
+        if (info.fdType == 0x4150504CL) {
+            /* An application: say that it has a bundle, and that the Finder has not looked
+               at it yet. Without this the Finder never reads its icon and shows the plain
+               application icon. */
+            info.fdFlags = (unsigned short)((info.fdFlags | 0x2000) & ~0x0100);
+        }
         FSpSetFInfo(&spec, &info);
+        if (info.fdType == 0x4150504CL && isRes) register_app(&spec, info.fdCreator);
+        touch_parent(&spec);
     }
     FlushVol(NULL, spec.vRefNum);
-    (void)isRes;
     if (err != noErr) reply_err(err, "write");
     else { out_s("OK "); out_n(size); out_c('\n'); }
 }
@@ -954,6 +1051,7 @@ static void run_command(char *line)
     else if (IS("DEL")) cmd_simple_file(0, argv[1], NULL);
     else if (IS("MKDIR")) cmd_simple_file(1, argv[1], NULL);
     else if (IS("RENAME")) cmd_simple_file(2, argv[1], argv[2]);
+    else if (IS("ICON")) cmd_icon(argv[1]);
     else if (IS("PROCS")) cmd_procs();
     else if (IS("REBOOT")) {
         /* Direct restart through the Shutdown Manager; volumes are flushed and unmounted. */

@@ -2,9 +2,11 @@
 
 "Web" is a System 7 application that browses the modern web from the Macintosh. The page
 is not rendered on the Mac. A **gateway** on a modern computer (port 6802) runs a headless
-Chromium through Playwright, which does the TLS, JavaScript and layout. The gateway sends
-the visible part of the page to the Mac as an 8-bit picture in the Mac's system colours,
-and the Mac sends back clicks, typing and scrolling.
+Chromium through Playwright, which does the TLS, JavaScript and layout. The Mac keeps one
+connection open. Each time the page's picture changes, the gateway sends the rectangles
+that changed, as 8-bit pixels in the Mac's system colours, and the Mac sends back clicks,
+typing and scrolling. Nothing is polled: a typed letter appears as soon as the page shows
+it, and nothing is sent while nothing moves.
 
 ```
 Mac: Web app --TCP 6802--> gateway.py --> headless Chromium --> the web
@@ -13,6 +15,7 @@ Mac: Web app --TCP 6802--> gateway.py --> headless Chromium --> the web
 | Part | File |
 |---|---|
 | Mac application (C, Retro68) | `lcagent/src/web.c`, toolbar icons in `lcagent/src/web_icons.h` |
+| Its 68020 assembly routines (LZ4 unpacking, row copying) | `lcagent/src/webfast.c` |
 | Its resources: `SIZE`, gateway address | `lcagent/src/web.r` |
 | Prebuilt application (MacBinary) | `dist/Web.bin` |
 | Gateway | `lcweb/gateway.py` |
@@ -26,9 +29,10 @@ On the Mac:
 - A 68020 or later processor: the application is compiled with `-m68020`
   (`lcagent/src/CMakeLists.txt`).
 - System 7 with MacTCP working ([zuluscsi-setup.md](zuluscsi-setup.md)).
-- A memory partition of 800 KB preferred, 520 KB minimum (`web.r`). The page picture
-  needs three buffers of width × height bytes (about 156 KB each for 494 x 317); the third
-  one, for reading ahead, is optional. Creator code `LCWb`.
+- A memory partition of 1216 KB preferred, 960 KB minimum (`web.r`). The application
+  keeps three screens of the page (the one shown, one above and one below, about 155 KB
+  each for 492 x 315), a buffer of one more screen for arriving data, and a 48 KB receive
+  buffer. Creator code `LCWb`.
 - Best with the screen at 256 colours using the standard system palette: the application
   then copies the picture to the screen without translating colours.
 
@@ -80,23 +84,23 @@ profile in `lcweb/profile/` and the zoom level in `lcweb/zoom.txt` (both ignored
 
 ### Test without the Mac
 
-`lcweb/testclient.py` sends one command and saves the frame as a PNG. Run it from an
-address in `LC_ALLOWED` (by default the server itself, `127.0.0.1`), with the Python
-environment above:
+`lcweb/testclient.py` plays the Mac's part: it connects, sends commands one after the
+other, prints every message it receives and saves the picture after each command as
+`testclient-N.png` in the current folder. Run it from an address in `LC_ALLOWED` (by
+default the server itself, `127.0.0.1`), with the Python environment above. Connecting
+replaces the Mac's connection, if there is one.
 
 ```sh
-venv/bin/python lcweb/testclient.py "GO en.wikipedia.org" page.png
-venv/bin/python lcweb/testclient.py "SCROLL 300" page2.png 10.0.0.110
+venv/bin/python lcweb/testclient.py "GO en.wikipedia.org" "SCROLL 285" "CENTER" "SCROLL 285"
+venv/bin/python lcweb/testclient.py 10.0.0.110 "GO example.com"
 ```
 
-The third argument is the gateway address (default `127.0.0.1`). It asks for a 494 x 320
-frame with frame number 0, so the whole picture is sent, and prints the time taken, the
-size in bytes, the scroll position, the page height, the URL and the title.
+A first argument that is not a command is the gateway address (default `127.0.0.1`).
 
 ## Use
 
 The window fills the screen below the menu bar. On a 512 x 384 screen the page area is
-494 x 317 pixels. At the top are seven buttons and the address field; the scroll bar is on
+492 x 315 pixels (the width is kept a multiple of 12 and the height a multiple of 3). At the top are seven buttons and the address field; the scroll bar is on
 the right. The window title shows the page title.
 
 When it opens, Web shows the gateway's start page, with links to a few sites.
@@ -106,29 +110,34 @@ When it opens, Web shows the gateway's start page, with links to a few sites.
 | Back button, File > Back (Command-[) | Previous page. |
 | Forward button, File > Forward (Command-]) | Next page. |
 | Reload button, File > Reload (Command-R) | Reload the page. |
-| Stop button, Command-period | Stop waiting for the current frame. The gateway still finishes the command. |
+| Stop button, Command-period | Stops the page loading. |
 | Home button, File > Start Page (Command-H) | The start page. |
 | Zoom out button, File > Zoom Out (Command-minus) | Smaller text, more of the page. |
 | Zoom in button, File > Zoom In (Command-=) | Larger text. |
 | File > Open Location (Command-L), or a click in the address field | Edit the address. |
 | Return or Enter in the address field | Go to the address, or search for the words typed (up to 380 characters). |
 | Click in the page | Clicks at that point in the page. |
-| Typing while the address field is not active | Typed into the page. Keys are collected and sent together after a pause of about 2/3 second, after more than 150 characters, or at once after Return, Enter or Tab. Delete, Escape and the arrow keys Left and Right are sent too. |
-| Up Arrow / Down Arrow (address field not active) | Scroll 64 pixels. |
-| Page Up / Page Down | Scroll by the page height minus 32 pixels. |
-| Space (no keys waiting, and no text field focused on the page) | Scroll down a page; Shift-Space scrolls up. With a text field focused, Option-Space scrolls and Space types a space. |
-| Scroll bar | Scroll; the new position is sent when the mouse is released. The arrows move 48 pixels, the grey area a page. |
+| Typing while the address field is not active | Typed into the page at once, key by key. Delete, Escape, Tab, Return and the arrow keys are sent too. |
+| Up Arrow / Down Arrow (no text field focused on the page) | Scroll 45 pixels. |
+| Page Up / Page Down | Scroll by the page height minus 30 pixels. |
+| Space (no text field focused on the page) | Scroll down a page; Shift-Space scrolls up. With a text field focused, Option-Space scrolls and Space types a space. |
+| Scroll bar | Scroll. The arrows move 45 pixels and the grey area a page, again and again while the mouse is held; the box jumps to a position when released. |
 | Edit > Cut, Copy, Paste, Clear | Work in the address field when it is active, through the system clipboard. |
 | File > Quit (Command-Q), or the close box | Quit. |
-| Caps Lock down | The title shows timings in ticks instead of the page title: total, receiving, unpacking, drawing. |
+| Caps Lock down | The title shows, for each frame, the ticks spent receiving, unpacking and drawing, and the bytes received. |
+
+Scrolling moves the picture on the Mac at once. The rows one screen above and one screen
+below the window are read ahead while the page is at rest, so a scroll usually shows the
+real page straight away; rows that have not arrived yet are white until they do.
 
 Messages in the window title:
 
 | Title | Meaning |
 |---|---|
-| `Cannot reach the gateway on the other computer` | The connection to port 6802 failed. |
-| `No answer from the gateway` | The connection closed, or the frame was not valid for this window size. A connection refused by `LC_ALLOWED` shows this too. |
-| `MacTCP could not be opened`, `MacTCP is not available` | MacTCP is missing or failed. |
+| `Connecting to the gateway` | A connection is being opened. |
+| `Cannot reach the gateway on the other computer` | The connection to port 6802 failed. The application tries again every 3 seconds. |
+| `Connection to the gateway lost` | The connection closed or a message was not valid. A connection refused by `LC_ALLOWED` shows this too. The application reconnects by itself. |
+| `MacTCP could not be opened` | MacTCP is missing or failed. |
 | `Not enough memory` | The page buffers could not be allocated. Give the application more memory. |
 
 ### What you type in the address field
@@ -136,7 +145,7 @@ Messages in the window title:
 | Input | The gateway opens |
 |---|---|
 | Empty, or `about:start` | The start page. |
-| Text containing `://`, or starting with `about:` | That URL as it is. |
+| Text containing `://` | That URL if it is `http://` or `https://`; a blank page for any other scheme. |
 | Text containing a space, or no dot | A DuckDuckGo search for the text. |
 | Anything else, for example `en.wikipedia.org` | `https://` followed by the text. |
 
@@ -147,104 +156,119 @@ opened" with the URL and the reason.
 
 Zoom is the number of picture pixels per page pixel: 0.5, 0.6, 0.75 (the default) or
 1.0. The gateway lays the page out in a viewport of the picture size divided by the zoom,
-so at 0.5 a 494-pixel-wide picture shows a page 988 pixels wide. The level is saved in
+so at 0.5 a 492-pixel-wide picture shows a page 984 pixels wide. The level is saved in
 `zoom.txt` in the data folder and survives restarts.
 
 ## How it works
 
-### Connections
+### One connection
 
-Each command uses its own TCP connection to port 6802: the Mac sends one line, the gateway
-sends one frame and closes. The gateway handles one request at a time, with a 30-second
-socket timeout.
+The Mac opens one TCP connection to port 6802 and keeps it. It sends text lines; the
+gateway sends binary messages. A new connection replaces the previous one. The gateway is
+a single loop: it handles one Mac.
 
-### Request
+### Mac to gateway
 
-```
-<width> <height> <last frame number> <COMMAND> [argument]\n
-```
+One line each, MacRoman, ending with a line feed:
 
-| Field | Content |
+| Line | Meaning |
 |---|---|
-| width, height | The page area in pixels, decimal. The gateway forces the width to 64..512 and even, the height to 64..342. The Mac rejects a frame whose size differs from what it asked. |
-| last frame number | The number of the complete frame the Mac holds, or 0 if it holds none (the Mac sets it to 0 while a frame is arriving, so an interrupted frame is followed by a complete one). |
-| COMMAND, argument | See below. Everything after the command name and one space is the argument. |
+| `HELLO <width> <height>` | Start, or start again: the gateway forgets what the Mac holds. The gateway rounds the width down to a multiple of 12 (72..504) and the height to a multiple of 3 (63..342); the Mac does the same before it asks. |
+| `GO <text>` | Open an address or search (see [What you type in the address field](#what-you-type-in-the-address-field)). The gateway returns as soon as the answer starts arriving, at most 20 seconds. |
+| `CLICK <x> <y>` | Click at that point of the picture; the gateway divides by the zoom. |
+| `KEY <characters>` | Type into the page. CR and ETX become Enter; BS Backspace; TAB Tab; ESC Escape; 0x1C to 0x1F the arrow keys Left, Right, Up, Down; DEL Delete. Other control characters are dropped. |
+| `SCROLL <dy>` | The Mac **has already moved** its picture by `dy` rows (negative is up); the page follows. Always a multiple of 3. |
+| `CENTER` | The Mac has put the shown screen back in the middle of its three-screen buffer. |
+| `SCROLLTO <y>` | Scroll the page to `y` picture pixels from the top. |
+| `BACK`, `FORWARD`, `RELOAD`, `STOP` | History, reload, stop loading. |
+| `ZOOM <1 or -1>` | One zoom step up or down. |
+| `ACK <frame number> [ticks...]` | That frame is on the screen. The optional numbers are the ticks the Mac spent receiving, unpacking and drawing it; the gateway logs them when `LC_DEBUG` is set. |
 
-The line is MacRoman, at most 2048 bytes.
+### Gateway to Mac
 
-| Command | Argument | Gateway action |
-|---|---|---|
-| `GO` | URL or search words | Opens it (see [What you type in the address field](#what-you-type-in-the-address-field)). Waits for `DOMContentLoaded`, at most 20 seconds. |
-| `CLICK` | `x y` | Clicks at that point. Coordinates are picture pixels in the page area; the gateway divides them by the zoom. |
-| `TYPE` | text | Types the text into the page. CR and ETX (Return, Enter) become Enter; BS Backspace; TAB Tab; ESC Escape; 0x1C to 0x1F the arrow keys Left, Right, Up, Down; DEL Delete. Other control characters are dropped. |
-| `SCROLL` | `dy` | Scrolls by `dy` picture pixels (negative is up). |
-| `SCROLLTO` | `y` | Scrolls to `y` picture pixels from the top. |
-| `BACK`, `FORWARD`, `RELOAD` | | History and reload. |
-| `ZOOM` | `1` or `-1` | One zoom step up (positive) or down. |
-| `FRAME` | | Nothing: just the current frame. |
-| `PEEK` | `dy` | The frame `dy` pixels further down, captured without scrolling the page. |
+All numbers are big-endian. Two kinds of message:
 
-Before every command the gateway sets the viewport to width / zoom by height / zoom page
-pixels if it differs. After a page load, click, typing or history step it waits for
-`DOMContentLoaded` (at most 15 seconds) and 150 ms more, then marks the page for 3 more
-frames ("come back for more"); after a scroll, for 1.
+**Title**: `W` `T`, address length (1 byte, at most 255), title length (1 byte, at most
+60), the address, the title. Both are MacRoman: curly apostrophes and dashes become
+ASCII, other characters MacRoman lacks become `?`. The address is empty for the start
+page.
 
-### Frame
+**Frame**: `W` `F`, then:
 
-The reply is a 29-byte header, then variable data. All numbers are big-endian.
-
-| Offset | Size | Field |
-|---|---|---|
-| 0 | 2 | Magic `WE`. |
-| 2 | 2 | Width. |
-| 4 | 2 | Height. |
-| 6 | 4 | Scroll position, in picture pixels. |
-| 10 | 4 | Page height, in picture pixels (at least the frame height). |
-| 14 | 2 | URL length (at most 255; 0 for `about:` pages). |
-| 16 | 2 | Title length (at most 60). |
-| 18 | 2 | Shift, signed: the rows to move the Mac's previous picture by before applying the changed rows. Row `y` of the moved picture is the old row `y + shift`. Its absolute value is always less than the height. |
-| 20 | 4 | Frame number. |
-| 24 | 1 | Flags: bit 0 = come back for more (the page is still loading or settling); bit 1 = a text field on the page has the focus. |
-| 25 | 4 | Length of the LZ4 block. |
-| 29 | URL length | URL, MacRoman. |
-| | title length | Title, MacRoman. |
-| | height | One byte per row: 1 if the row is sent, 0 if the Mac keeps it. |
-| | LZ4 length | The sent rows, top to bottom, concatenated and packed as one raw LZ4 block (no frame, no stored size). It unpacks to (rows sent × width) bytes. |
+| Size | Field |
+|---|---|
+| 4 | Frame number. |
+| 4 | Scroll position, in picture pixels. |
+| 4 | Page height, in picture pixels (at least the window height). |
+| 1 | Flags: 1 = the page is still loading; 2 = a text field on the page has the focus; 4 = the rectangles are whole rows that follow one another; 8 = blank the rows read ahead (a new page). |
+| 2 | How many `SCROLL` and `CENTER` lines the gateway had taken into account when it made the frame, modulo 65536. |
+| 2 | Number of rectangles (at most 200). |
+| 4 | Length of the pixels once unpacked. |
+| 4 | Length of the LZ4 block. |
+| 8 each | The rectangles: x, y (signed), width, height. `y` counts from the top row of the window: negative above it, the window height or more below it. |
+| | The rectangles' pixels, one rectangle after the other, packed as one raw LZ4 block (no frame, no stored size). |
 
 Each pixel is one byte, an index into the standard Macintosh 8-bit system colour table
 (`clut` 72; `mac_palette()` in `gateway.py` builds the same table).
 
-The URL and title are converted to MacRoman: curly apostrophes and dashes become ASCII,
-other characters MacRoman lacks become `?`.
-
 ### Sending only what changed
 
-The gateway remembers the last frame it sent and its scroll position. If the Mac's last
-frame number matches, the gateway compares each new row with the old row at the scrolled
-offset (`shift` is the scroll difference, unless it is a full screen or more) and sends
-only rows that differ. If the number matches the read-ahead frame instead, it compares
-against that. Otherwise every row is sent. When nothing changed and nothing moved, the
-frame keeps the Mac's frame number, so a read-ahead stays valid.
+- Chromium's **screencast** tells the gateway whenever the page's picture changes. The
+  gateway reduces it to the window size, turns it into system colours and compares it
+  with a model of what the Mac holds. Changed rows are grouped into bands of at most 24
+  rows, each narrowed to the columns that differ. A blinking cursor costs a few dozen
+  bytes.
+- **Flow control.** At most two frames are unacknowledged at a time. While the Mac is
+  busy the page keeps changing on the gateway, and the next frame carries the latest
+  state, never a backlog. A large change is cut into pieces of about 36,000 pixels, top
+  first, so the page appears as it arrives.
+- **Idle.** After 4 seconds without a change the screencast is stopped and the page is
+  looked at once a second; any command wakes it.
+- A Mac that does not acknowledge a frame for 20 seconds is disconnected.
 
-### Polling and reading ahead (the Mac's side)
+### Scrolling and reading ahead
 
-- **Polling.** When bit 0 of the flags is set, the Mac asks for `FRAME` again half a
-  second later, up to 10 times per action, to pick up a page that is still loading.
-- **Read-ahead.** When nothing else is pending, the Mac sends `PEEK <page height - 32>`
-  a quarter second after a frame and keeps the result in its third buffer. The gateway
-  answers with frame number 0 and no picture when the page is not fully loaded or there is
-  nothing further down. When the user then pages down, the Mac shows the stored screen at
-  once and sends the `SCROLL` quietly; the gateway answers with only the rows that differ
-  from that screen. If the user clicks or types while a read-ahead is being unpacked, the
-  Mac drops it.
-- The Mac checks the magic, the size, the URL and title lengths, the shift and the packed
-  length; a frame that fails these checks is discarded.
+The Mac holds three screens of the page in one buffer: the screen shown and, normally,
+one above and one below. The gateway keeps a model of the same buffer.
+
+- **Scrolling is local.** The Mac shows another part of its buffer at once and sends
+  `SCROLL dy`. No bytes move while the shown part stays inside the buffer; when it would
+  leave it, the contents are moved so that the shown part is in the middle again and the
+  rows that come in are blank. Half a second after the last scroll the Mac re-centres
+  anyway and says `CENTER`. The gateway applies the same rule to its model
+  (`Client.scroll` in `gateway.py`, `set_view` in `web.c`), so it always knows which rows
+  the Mac has.
+- **Frames in flight.** A frame made before the gateway saw a scroll carries an older
+  count; the Mac adds up the scrolls done since (it remembers the last 32) and moves the
+  frame's rectangles by as much.
+- **Reading ahead.** When the page has finished loading, the screen is right and nothing
+  has moved for 0.3 second, the gateway captures the rows the Mac lacks below the window,
+  then above it, without scrolling the page (`Page.captureScreenshot` beyond the
+  viewport), and sends them like any other rows. Screen changes always go first.
+- Sizes are multiples of 12 x 3 and scroll steps multiples of 3 rows, because the zooms
+  reduce the page by exact ratios (3:4, 3:5, 1:2): rows moved by a multiple of 3 are then
+  the very same rows after the move, and rows read ahead match what the page shows once it
+  has scrolled there. Pages that change their layout when scrolled (a header that
+  shrinks) are corrected by an ordinary frame after the scroll.
+- When the address changes, the gateway forgets the rows read ahead and sets flag 8, so
+  that the Mac blanks them: a scroll never shows rows of the previous page.
+
+### On the Mac
+
+- Receiving is asynchronous (`TCPRcv` with a 48 KB buffer); packed pixels are received
+  straight to the end of the work buffer and unpacked at its start.
+- `lz4_unpack` and `copy_rows` are written in 68020 assembly (`webfast.c`, with C
+  versions for other processors). The unpacker checks every length against the output:
+  damaged data cannot write outside the buffer.
+- Frames made of whole rows (flag 4) are unpacked straight into the picture.
+- When the window is in front, fully visible, and the screen is in 256 colours with the
+  standard palette, pixels are copied straight into screen memory; otherwise through
+  `CopyBits`.
 
 ### Making the picture
 
-1. Chromium captures the page area at the current scroll position through the DevTools
-   protocol (`Page.captureScreenshot` with a clip, scaled by the zoom); the result is
-   resized to the exact picture size if needed.
+1. The screencast gives the window at full size; the gateway reduces it to the picture
+   size (Lanczos) and sharpens it lightly, which keeps small text crisp.
 2. Picture areas (images, video, canvases, `<picture>`, and elements with a CSS background
    image, at least 24 x 24 pixels, at most 200 areas) get a 4 x 4 ordered dither. The
    pattern is fixed to the page rather than the screen, so a scrolled picture keeps the
@@ -272,6 +296,7 @@ frame keeps the Mac's frame number, so a read-ahead stays valid.
 |---|---|---|---|
 | `LC_ALLOWED` | `gateway.py` | `10.0.0.240,127.0.0.1` | Comma-separated client addresses allowed to connect, compared exactly. Others are logged as `refused` and disconnected. The default is the example Mac address plus the local host. |
 | `LC_DATA` | `gateway.py` | the `lcweb/` folder | Where the browser profile (`profile/`) and `zoom.txt` are kept. `/data` in the container. |
+| `LC_DEBUG` | `gateway.py` | unset | When set, the log also shows which rows each frame carries and how long the Mac took to show it. |
 | `LC_HOST`, `LC_CLAUDE` | | | Not used by the gateway; they configure the chat (see [claude-chat.md](claude-chat.md)). |
 
 The port (6802) is a constant in `gateway.py` and `web.c`. The Mac's gateway address is
@@ -292,12 +317,14 @@ the `STR ` 128 resource described above. The start page is the `START_PAGE` stri
 - Between the Mac and the gateway everything is unencrypted on the local network: page
   pictures, URLs and typed text, passwords included. The gateway's own connections to
   websites use TLS as usual.
-- The gateway log records every command with its argument (URLs included), but for `TYPE`
+- The gateway log records every command with its argument (URLs included), but for `KEY`
   only the number of keys.
 
 ## Limits and troubleshooting
 
-- A Wikipedia page takes about 2 to 3 seconds to reach the Mac.
+- On a Macintosh LC a small change (a typed letter, a cursor) shows in about 0.1 to 0.2
+  second; a full screen of new text takes about a second and arrives top first. The
+  link carries about 60 KB per second.
 - Pages are pictures in 256 colours. Text on the page cannot be selected or copied.
 - Only clicks, typing and vertical scrolling reach the page: no hover, right-click, drag,
   mouse wheel or horizontal scrolling. Command-key combinations go to the Mac's menus, not
@@ -309,9 +336,10 @@ the `STR ` 128 resource described above. The start page is the `START_PAGE` stri
 | Symptom | Cause and remedy |
 |---|---|
 | `Cannot reach the gateway on the other computer` | Check the address in `STR ` 128, that the gateway is running (`web gateway listening on port 6802` in its log), and that port 6802 is reachable from the Mac. |
-| `No answer from the gateway` and `refused <address>` in the log | The Mac's address is not in `LC_ALLOWED`, or the gateway sees another address (Docker bridge networking instead of host networking). |
-| `No answer from the gateway` with `frame failed:` in the log | Chromium failed while capturing the frame, so nothing was sent; try the action again. (`command failed:` lines mean only the command failed; the current frame was still sent.) |
+| `Connection to the gateway lost` again and again, and `refused <address>` in the log | The Mac's address is not in `LC_ALLOWED`, or the gateway sees another address (Docker bridge networking instead of host networking). |
+| `frame failed:` or `command failed:` in the log | Chromium failed on that step; the gateway carries on. Try the action again. |
 | `Not enough memory` | Raise the application's memory in its Get Info window, or quit other applications. |
 | Slow drawing | Set the screen to 256 colours with the standard palette, so the picture is copied without colour translation. Hold Caps Lock to see where the time goes. |
-| A page stays incomplete | The Mac polls at most 10 times per action. Press Reload, or scroll to request a new frame. |
+| A page stays incomplete | Press Reload. |
+| An application icon is the plain one after copying with LCAgent | The Finder shows new icons after a restart; see [lcagent.md](lcagent.md). |
 | Images missing on some sites | See the user-agent note under [The browser](#the-browser). |

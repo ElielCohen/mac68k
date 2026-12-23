@@ -1,6 +1,6 @@
-/* SIZE: can run in background, 32-bit clean; 800K preferred, 520K minimum */
+/* SIZE: can run in background, 32-bit clean; 1216K preferred, 960K minimum */
 data 'SIZE' (-1) {
-    $"5880 000C 8000 0008 2000"
+    $"5880 0013 0000 000F 0000"
 };
 /* Gateway address (the computer running the gateway). Edit with ResEdit if it changes. */
 data 'STR ' (128, "Gateway address") {

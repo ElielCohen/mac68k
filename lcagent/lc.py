@@ -16,6 +16,7 @@ Usage: lc.py [--host 10.0.0.240] <command> [args]
   quitapp <4-char signature>        ask an application to quit
   front <4-char signature>
   restart | shutdown                at once, through the Shutdown Manager: open documents are not saved
+  icon <mac path>                   enter an application's icons in the desktop database (put does it too)
   slots | mv <mac path> <mac folder> | tone [n] [m] | vol [level] | bless <folder> | startup <disk>
   update <LCAgent.bin> [mac folder] upload a new agent, switch to it, keep the name LCAgent
 """
@@ -203,6 +204,8 @@ def main():
         print(" ".join(x.decode() for x in a.call("VOL", *args)))
     elif c in ("bless", "startup"):
         print(" ".join(x.decode() for x in a.call(c.upper(), *args)))
+    elif c == "icon":
+        print(" ".join(x.decode() for x in a.call("ICON", args[0])))
     elif c == "mkdir":
         a.call("MKDIR", args[0])
     elif c == "rename":

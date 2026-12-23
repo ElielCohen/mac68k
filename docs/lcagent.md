@@ -96,6 +96,7 @@ on standard error, and closes.
 | `ls` | `<mac path>` | Lists a folder, or describes one file. | `LIST` |
 | `get` | `<mac path> <local file>` | Copies the data fork to a local file; with `--rsrc`, the resource fork. | `GET` |
 | `put` | `<local file> <mac path>` | Copies a local file to the Mac. A local name ending in `.bin` is read as MacBinary and unpacked into both forks with its type and creator. Any other file goes to the data fork (or the resource fork with `--rsrc`). | `PUT` |
+| `icon` | `<mac path>` | Enters an application's icons in the disk's desktop database and prints what the database then holds. `put` already does this for applications; use it for one copied by an older LCAgent. | `ICON` |
 | `rm` | `<mac path>` | Deletes a file or an empty folder. | `DEL` |
 | `mkdir` | `<mac path>` | Creates a folder. | `MKDIR` |
 | `rename` | `<mac path> <new name>` | Renames in place. | `RENAME` |
@@ -211,12 +212,13 @@ Arguments in brackets are optional. "List" means the `OK` / lines / `.` form.
 
 | Command | Arguments | Reply |
 |---|---|---|
-| `PING` | | `OK LCAgent 9` (the agent version). |
+| `PING` | | `OK LCAgent 12` (the agent version). |
 | `INFO` | | List of `key=value` lines, see [INFO](#info). |
 | `VOLS` | | List, one line per volume: name, volume reference number, allocation block size, total blocks, free blocks, driver reference number, directory ID of the blessed System Folder. |
 | `LIST` | path | List. A folder gives one line per item; a file gives one line for itself. Folder: `D`, name, `-`, `-`, `0`, `0`, modification date. File: `F`, name, type, creator, data fork length, resource fork length, modification date. Dates are Mac seconds (since 1904). `ERR <code> path` if not found. |
 | `GET` | path [fork] | `OK <size> <type> <creator> <finder flags>` then `<size>` bytes. A fork argument starting with `r` reads the resource fork; anything else the data fork. |
 | `PUT` | path fork size type creator | Followed by `size` bytes. Creates the file if missing (type and creator `????` when given as 0), empties the chosen fork, writes it, then sets type and creator if non-zero. Reply `OK <size>` after all bytes are read, or `ERR <code> write`. |
+| `ICON` | path | For an application (type `APPL`): sets the "has bundle" Finder flag, clears "inited", enters its `ICN#`, `icl4`, `icl8`, `ics#`, `ics4`, `ics8` resources (ID 128) and the application itself in the volume's desktop database, and marks the folder as changed. Replies `OK path <error> ref <database reference> icon <error reading the large icon back> size <its size> flags <Finder flags>`. `PUT` does the same after writing the resource fork of an application. |
 | `DEL` | path | `OK`. Deletes a file or an empty folder. |
 | `MKDIR` | path | `OK`, or `ERR -48 file` if the name exists. |
 | `RENAME` | path new-name | `OK`. |
@@ -304,6 +306,18 @@ Mac can:
 Use it only on a trusted home network, and never forward port 6800 from the internet.
 Quit LCAgent (File > Quit, or `QUIT`) or take it out of Startup Items when it is not
 wanted.
+
+## Application icons
+
+An application written fork by fork over the network is never "seen arriving" by the
+Finder, so the Finder does not read its bundle and shows the plain application icon.
+LCAgent therefore does the Finder's part itself when it writes an application: it sets the
+"has bundle" flag and enters the icons in the desktop database (see `ICON` above).
+
+The Finder remembers, until it restarts, that a creator code had no icon. An application
+whose plain icon was already shown keeps it until the Mac restarts
+(`python3 lcagent/lc.py restart`); after that its own icon appears. This was observed on
+System 7.1.1.
 
 ## Limits and troubleshooting
 

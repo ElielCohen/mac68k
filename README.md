@@ -9,7 +9,7 @@ tested on, one such machine with a ZuluSCSI SD-card adapter.
 |---|---|---|---|
 | **LCAgent** | Remote-control agent: files, programs, screenshots, mouse and keyboard over TCP | the Mac | [docs/lcagent.md](docs/lcagent.md) |
 | **Claude** | Chat program that talks to Claude through a small relay | the Mac + a relay | [docs/claude-chat.md](docs/claude-chat.md) |
-| **Web** | Browser: a headless Chromium on a server draws the page, the Mac displays it | the Mac + a gateway | [docs/web-browser.md](docs/web-browser.md) |
+| **Web** | Live browser: a headless Chromium on a server draws the page, the Mac shows the changes as they happen | the Mac + a gateway | [docs/web-browser.md](docs/web-browser.md) |
 | **Pip's Island** | Original 3D platform game, 4 worlds, 24 levels | the Mac | [docs/pips-island.md](docs/pips-island.md) |
 | **lcserver** | The relay and the gateway in one Docker container, for a NAS or any always-on machine | Docker | [docs/nas-install.md](docs/nas-install.md) |
 
